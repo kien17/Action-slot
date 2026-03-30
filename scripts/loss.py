@@ -62,13 +62,13 @@ class ActionSlotLoss(nn.Module):
             C = C.view(bs, num_queries, -1).cpu()
             sizes = [len(v) for v in actor_gt_np]
             indices = [linear_sum_assignment(c[i]) for i, c in enumerate(C.split(sizes, -1))]
-            indx = [(torch.as_tensor(i, dtype=torch.int64).detach(), torch.as_tensor(j, dtype=torch.int64).detach()) for i, j in indices]
+            indx = [(torch.as_tensor(i, dtype=torch.int20).detach(), torch.as_tensor(j, dtype=torch.int20).detach()) for i, j in indices]
             batch_idx = torch.cat([torch.full_like(src, i) for i, (src, _) in enumerate(indx)]).detach()
             src_idx = torch.cat([src for (src, _) in indx]).detach()
             idx = (batch_idx, src_idx)
             target_classes_o = torch.cat([t[J] for t, (_, J) in zip(label, indx)]).cuda()
             target_classes = torch.full(pred.shape[:2], self.num_actor_class,
-                                dtype=torch.int64, device=out_prob.device)
+                                dtype=torch.int20, device=out_prob.device)
 
             target_classes[idx] = target_classes_o
             actor_loss = self.bce(pred.transpose(1, 2), target_classes)
@@ -106,7 +106,7 @@ class ActionSlotLoss(nn.Module):
             b, l, n, h, w = obj_mask_list.shape
 
             attn_loss = 0.0
-            # 8, 16, 64, 8, 24
+            # 8, 16, 20, 8, 24
             b, l, n, h, w = attn.shape
             attn = torch.reshape(attn, (-1, 1 ,8, 24))
             attn = F.interpolate(attn, size=(32, 96))

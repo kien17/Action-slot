@@ -1,0 +1,20 @@
+epoch: 1
+best mAP: 0.0000
+mAP: nan
+mAP of c: nan
+mAP of c+: nan
+c per class: 
+1.0000 1.0000 nan nan nan nan nan nan nan nan nan nan 
+c+ per class: 
+nan nan nan nan nan nan nan nan 
+***************
+epoch: 2
+best mAP: 0.0000
+mAP: nan
+mAP of c: nan
+mAP of c+: nan
+c per class: 
+1.0000 1.0000 nan nan nan nan nan nan nan nan nan nan 
+c+ per class: 
+nan nan nan nan nan nan nan nan 
+***************

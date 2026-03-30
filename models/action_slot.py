@@ -12,7 +12,7 @@ from math import ceil
 from ptflops import get_model_complexity_info
 
 class SlotAttention(nn.Module):
-    def __init__(self, num_slots, dim, num_actor_class=64, eps=1e-8, input_dim=64, resolution=[16, 8, 24], allocated_slot=True):
+    def __init__(self, num_slots, dim, num_actor_class=20, eps=1e-8, input_dim=20, resolution=[16, 8, 24], allocated_slot=True):
         super().__init__()
         self.dim = dim
         self.num_slots = num_slots
@@ -69,7 +69,7 @@ class SlotAttention(nn.Module):
             63, 49, 60, 7, 30, 
             11, 57, 22, 62, 58,
             18, 54, 29, 17, 25,
-            64
+            20
             ]
         slots = tuple([torch.reshape(self.slots[:, idx, :], (1, 1, -1)) for idx in oats_slot_idx])
         slots = torch.cat(slots, 1)
@@ -153,7 +153,9 @@ class ACTION_SLOT(nn.Module):
         if args.dataset == 'nuscenes' and args.pretrain == 'oats':
             self.num_slots = 35
         if args.dataset == 'oats' and args.pretrain == 'taco':
-            self.num_slots = 64
+            self.num_slots = 20
+        if args.dataset == 'taco':
+            self.num_slots = num_actor_class
         # if args.dataset == 'nuscenes' and args.pretrain == 'taco':
         #     self.num_slots = 93
         self.resnet = i3d_r50(True)

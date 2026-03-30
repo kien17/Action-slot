@@ -1,5 +1,6 @@
 import sys
 sys.path.append('../')
+sys.path.append('.')
 
 import argparse
 import json
@@ -13,8 +14,10 @@ import matplotlib.pyplot as plt
 # matplotlib.use('TkAgg')
 
 from sklearn.metrics import average_precision_score
+from sklearn.exceptions import UndefinedMetricWarning
 from scipy.optimize import linear_sum_assignment
 
+import warnings
 import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
@@ -30,6 +33,13 @@ from datasets.taco import TACO
 from model import generate_model
 from loss import ActionSlotLoss
 from utils import AverageMeter
+
+def safe_average_precision(y_true, y_score):
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', UndefinedMetricWarning)
+        ap = average_precision_score(y_true, y_score)
+    return float(np.nan_to_num(ap, nan=0.0, posinf=0.0, neginf=0.0))
+
 
 def plot_result(result,args):
     """
@@ -88,6 +98,7 @@ class Engine(object):
         self.val_loss = []
         self.bestval = 1e10
         self.best_mAP = 1e-5
+        self.best_log = []
         self.reset_log()
         
     def reset_log(self):
@@ -318,46 +329,26 @@ class Engine(object):
             map_pred_actor_list = np.array(map_pred_actor_list)
             label_actor_list = np.array(label_actor_list)
 
-            mAP = average_precision_score(
+            mAP = safe_average_precision(
                     label_actor_list,
                     map_pred_actor_list.astype(np.float32),
                     )
-            c_mAP = average_precision_score(
+            c_mAP = safe_average_precision(
                     label_actor_list[:, :12],
                     map_pred_actor_list[:, :12].astype(np.float32)
                     )
-            b_mAP = average_precision_score(
-                    label_actor_list[:, 24:36],
-                    map_pred_actor_list[:, 24:36].astype(np.float32)
+            group_c_mAP = safe_average_precision(
+                    label_actor_list[:, 12:20],
+                    map_pred_actor_list[:, 12:20].astype(np.float32)
                     )
-            p_mAP = average_precision_score(
-                    label_actor_list[:, 48:56],
-                    map_pred_actor_list[:, 48:56].astype(np.float32),
-                    )
-            group_c_mAP = average_precision_score(
-                    label_actor_list[:, 12:24],
-                    map_pred_actor_list[:, 12:24].astype(np.float32)
-                    )
-            group_b_mAP = average_precision_score(
-                    label_actor_list[:, 36:48],
-                    map_pred_actor_list[:, 36:48].astype(np.float32)
-                    )
-            group_p_mAP = average_precision_score(
-                    label_actor_list[:, 56:64],
-                    map_pred_actor_list[:, 56:64].astype(np.float32),
-                    )
-            mAP_per_class = average_precision_score(
-                    label_actor_list,
-                    map_pred_actor_list.astype(np.float32),	
-                    average=None)
+            mAP_per_class = np.array([
+                    safe_average_precision(label_actor_list[:, i], map_pred_actor_list[:, i].astype(np.float32))
+                    for i in range(self.num_actor_class)
+            ])
 
             print(f'(val) mAP: {mAP}')
             print(f'(val) mAP of the c: {c_mAP}')
-            print(f'(val) mAP of the b: {b_mAP}')
-            print(f'(val) mAP of the p: {p_mAP}')
             print(f'(val) mAP of the c+: {group_c_mAP}')
-            print(f'(val) mAP of the b+: {group_b_mAP}')
-            print(f'(val) mAP of the p+: {group_p_mAP}')
 
             print(f'acc of the ego: {self.correct_ego/self.total_ego}')
             writer.add_scalar('ego', self.correct_ego/self.total_ego, self.cur_epoch)
@@ -366,11 +357,7 @@ class Engine(object):
                 self.best_log = [
                     f'(val) mAP: {mAP}',
                     f'(val) mAP of the c: {c_mAP}',
-                    f'(val) mAP of the b: {b_mAP}',
-                    f'(val) mAP of the p: {p_mAP}',
-                    f'(val) mAP of the c+: {group_c_mAP}',
-                    f'(val) mAP of the b+: {group_b_mAP}',
-                    f'(val) mAP of the p+: {group_p_mAP}'
+                    f'(val) mAP of the c+: {group_c_mAP}'
                 ]
                 save_cp = True
             print(f'best mAP : {self.best_mAP}')
@@ -384,42 +371,35 @@ class Engine(object):
                 f.write('\n')
                 f.write('mAP of c: %.4f' % c_mAP)
                 f.write('\n')
-                f.write('mAP of b: %.4f' % b_mAP)
-                f.write('\n')
-                f.write('mAP of p: %.4f' % p_mAP)
-                f.write('\n')
                 f.write('mAP of c+: %.4f' % group_c_mAP)
                 f.write('\n')
-                f.write('mAP of b+: %.4f' % group_b_mAP)
-                f.write('\n')
-                f.write('mAP of p+: %.4f' % group_p_mAP)
-                f.write('\n')
 
-                f.write('c per class: + \n')
+                f.write('c per class: \n')
                 for ap in mAP_per_class[:12].tolist():
                     f.write("%.4f " % ap)
                 f.write('\n')
-                f.write('b per class: \n')
-                for ap in mAP_per_class[12:24].tolist():
-                    f.write("%.4f " % ap)
-                f.write('\n')
                 f.write('c+ per class: \n')
-                for ap in mAP_per_class[24:36].tolist():
-                    f.write("%.4f " % ap)
-                f.write('\n')
-                f.write('b+ per class: \n')
-                for ap in mAP_per_class[36:48].tolist():
-                    f.write("%.4f " % ap)
-                f.write('\n')
-                f.write('p per class: \n')
-                for ap in mAP_per_class[48:56].tolist():
-                    f.write("%.4f " % ap)
-                f.write('\n')
-                f.write('p+ per class: \n')
-                for ap in mAP_per_class[56:64].tolist():
+                for ap in mAP_per_class[12:20].tolist():
                     f.write("%.4f " % ap)
                 f.write('\n')
                 f.write('*'*15 + '\n')
+
+            # Lưu form báo cáo mở rộng (giống mẫu bạn đưa)
+            with open(os.path.join(logdir, 'mAP_report.txt'), 'a') as f2:
+                f2.write(f'epoch: {self.cur_epoch}\n')
+                f2.write(f'best mAP: {self.best_mAP:.4f}\n')
+                f2.write(f'mAP: {mAP:.4f}\n')
+                f2.write(f'mAP of z: {c_mAP:.4f}\n')
+                f2.write(f'mAP of c: {group_c_mAP:.4f}\n')
+                f2.write('z per class: \n')
+                for ap in mAP_per_class[:12].tolist():
+                    f2.write(f'{ap:.4f} ')
+                f2.write('\n')
+                f2.write('c per class: \n')
+                for ap in mAP_per_class[12:20].tolist():
+                    f2.write(f'{ap:.4f} ')
+                f2.write('\n')
+                f2.write('*'*15 + '\n')
 
             total_loss = self.loss_epoch / float(self.num_batches)
             tqdm.write(f'Epoch {self.cur_epoch:03d} Loss: {total_loss:3.3f}')            
@@ -440,12 +420,13 @@ class Engine(object):
 
 if __name__ == '__main__':
     args, logdir = get_parser()
+    logdir = logdir.replace(':', '_').replace('\n', '_')
     print(args)
     writer = SummaryWriter(log_dir=logdir)
     seq_len = args.seq_len
 
     num_ego_class = 4
-    num_actor_class = 64
+    num_actor_class = 20
 
     print('initialize train set')
     train_set = TACO(args=args, split='train')

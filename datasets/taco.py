@@ -43,7 +43,7 @@ class TACO(Dataset):
 
         self.step = []
         self.start_idx = []
-        self.num_class = 64
+        self.num_class = 20
         self.max_num_obj = []
         
         self.Max_N = Max_N
@@ -400,12 +400,12 @@ def get_obj_mask(obj_path):
     obj_masks = np.load(obj_path)
     # obj_masks = list(seg_dict.values())
     if obj_masks.shape[0] == 0:
-        obj_masks = torch.zeros([64, 32, 96], dtype=torch.int32)
+        obj_masks = torch.zeros([20, 32, 96], dtype=torch.int32)
     else:
         obj_masks = torch.from_numpy(np.stack(obj_masks, 0))
     # img = torch.flip(torch.from_numpy(img).type(torch.int).permute(2,0,1),[0])
     obj_masks = obj_masks.type(torch.int)
-    pad_num = 64 - obj_masks.shape[0]
+    pad_num = 20 - obj_masks.shape[0]
     obj_masks = torch.cat((obj_masks, torch.zeros([pad_num, 32, 96], dtype=torch.int32)), dim=0)
     obj_masks = obj_masks.type(torch.float32)
 
@@ -446,45 +446,24 @@ def to_np_no_norm(v):
         v[i] = transform(v[i])
     return v
 
-def get_labels(args, gt, num_slots=64):   
-    num_class = 64
+def get_labels(args, gt, num_slots=20):   
+    num_class = 20
     model_name = args.model_name
     allocated_slot = args.allocated_slot
     agent_label = gt['agents']
     ego_label = gt['ego']
 
-    ego_table = {'e:z1-z1': 0, 'e:z1-z2': 1, 'e:z1-z3':2, 'e:z1-z4': 3}
+    ego_table = {'z1-z1': 0, 'z1-z2': 1, 'z1-z3':2, 'z1-z4': 3}
 
-    actor_table = { 'c:z1-z2': 0, 'c:z1-z3':1, 'c:z1-z4':2,
-                    'c:z2-z1': 3, 'c:z2-z3': 4, 'c:z2-z4': 5,
-                    'c:z3-z1': 6, 'c:z3-z2': 7, 'c:z3-z4': 8,
-                    'c:z4-z1': 9, 'c:z4-z2': 10, 'c:z4-z3': 11,
+    actor_table = { 'z1-z2': 0, 'z1-z3':1, 'z1-z4':2,
+                    'z2-z1': 3, 'z2-z3': 4, 'z2-z4': 5,
+                    'z3-z1': 6, 'z3-z2': 7, 'z3-z4': 8,
+                    'z4-z1': 9, 'z4-z2': 10, 'z4-z3': 11,
 
-                    'c+:z1-z2': 12, 'c+:z1-z3':13, 'c+:z1-z4':14,
-                    'c+:z2-z1': 15, 'c+:z2-z3': 16, 'c+:z2-z4': 17,
-                    'c+:z3-z1': 18, 'c+:z3-z2': 19, 'c+:z3-z4': 20,
-                    'c+:z4-z1': 21, 'c+:z4-z2': 22, 'c+:z4-z3': 23,
-
-                    'b:z1-z2': 24, 'b:z1-z3':25, 'b:z1-z4':26,
-                    'b:z2-z1': 27, 'b:z2-z3': 28, 'b:z2-z4': 29,
-                    'b:z3-z1': 30, 'b:z3-z2': 31, 'b:z3-z4': 32,
-                    'b:z4-z1': 33, 'b:z4-z2': 34, 'b:z4-z3': 35,
-
-                    'b+:z1-z2': 36, 'b+:z1-z3':37, 'b+:z1-z4':38,
-                    'b+:z2-z1': 39, 'b+:z2-z3': 40, 'b+:z2-z4': 41,
-                    'b+:z3-z1': 42, 'b+:z3-z2': 43, 'b+:z3-z4': 44,
-                    'b+:z4-z1': 45, 'b+:z4-z2': 46, 'b+:z4-z3': 47,
-
-
-                    'p:c1-c2': 48, 'p:c1-c4': 49, 
-                    'p:c2-c1': 50, 'p:c2-c3': 51, 
-                    'p:c3-c2': 52, 'p:c3-c4': 53, 
-                    'p:c4-c1': 54, 'p:c4-c3': 55,
-
-                    'p+:c1-c2': 56, 'p+:c1-c4': 57, 
-                    'p+:c2-c1': 58, 'p+:c2-c3': 59, 
-                    'p+:c3-c2': 60, 'p+:c3-c4': 61, 
-                    'p+:c4-c1': 62, 'p+:c4-c3': 63 
+                    'c1-c2': 12, 'c1-c4': 13, 
+                    'c2-c1': 14, 'c2-c3': 15, 
+                    'c3-c2': 16, 'c3-c4': 17, 
+                    'c4-c1': 18, 'c4-c3': 19 
                     }
 
     ego_label = torch.tensor(ego_label)
