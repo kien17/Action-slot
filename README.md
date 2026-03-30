@@ -1,6 +1,108 @@
-# [CVPR 2024] Action-slot: Visual Action-centric Representations for Multi-label Atomic Activity Recognition in Traffic Scenes
+# Action-slot (TACO 20-class Action Setup)
 
-<sup>1</sup>[Chi-Hsi Kung](https://hankkung.github.io/website/),  <sup>1,</sup>[Shu-Wei Lu](https://www.linkedin.com/in/shu-wei-lu/),  <sup>2</sup>[Yi-Hsuan Tsai](https://sites.google.com/site/yihsuantsai/),  <sup>1</sup>[Yi-Ting Chen](https://sites.google.com/site/yitingchen0524)
+This README is a minimal working guide for the modified Action-slot code in this workspace. The target is TACO dataset with action-centric labels only (20 classes) and allocated slot mode.
+
+## 1. Environment
+
+1. Activate conda env:
+   ```bash
+   conda activate quankien
+   ```
+2. Install dependencies:
+   ```bash
+   cd /network-volume/quankien/Action-slot
+   pip install -r requirements.txt
+   ```
+
+## 2. Data
+
+TACO dataset path in this setup:
+- `/home/jovyan/data/taco_dataset`
+
+Put all extracted data there. In queries below, use `--root /home/jovyan/data/taco_dataset`.
+
+## 3. Model config
+
+- `--model_name action_slot`
+- `--backbone x3d`
+- `--allocated_slot` (important for 20-action mode)
+- `--num_slots 20` (or set in code to 20 via `TACO` and `ACTION_SLOT` changes)
+- `--seq_len 16` is default input length
+- `--channel 256` recommended
+
+## 4. Training command
+
+```bash
+cd /network-volume/quankien/Action-slot/scripts
+python train_taco.py \
+  --dataset taco \
+  --model_name action_slot \
+  --backbone x3d \
+  --allocated_slot \
+  --root /home/jovyan/data/taco_dataset \
+  --num_slots 20 \
+  --batch_size 12 \
+  --epochs 100 \
+  --seq_len 16 \
+  --channel 256 \
+  --bg_slot \
+  --bg_mask \
+  --action_attn_weight 1 \
+  --bg_attn_weight 0.5
+```
+
+## 5. Evaluation (TACO)
+
+```bash
+cd /network-volume/quankien/Action-slot/scripts
+python eval_taco.py \
+  --dataset taco \
+  --model_name action_slot \
+  --root /home/jovyan/data/taco_dataset \
+  --cp [path_to_checkpoint] \
+  --num_slots 20 \
+  --allocated_slot \
+  --bg_slot
+```
+
+## 6. Behavior changes applied (from your request)
+
+- `TACO.get_labels` modified to output label vector size 20 (action channel only) in allocated/non-allocated paths.
+- `ACTION_SLOT` now sets `self.num_slots=20` under TACO dataset.
+- `train_taco.py` metrics (mAP) now use `safe_average_precision` and only 20-class downstream metrics.
+
+## 7. What to check if things go wrong
+
+1. Python module search: in `scripts/train_taco.py`, ensure:
+   ```python
+   sys.path.append('..')
+   sys.path.append('.')
+   ```
+2. `i3d_kinetics` import: install `pytorchvideo`.
+3. If mAP is NaN, ensure labels in the TACO split actually includes those 20 classes (not all zeros in a category).
+4. If you see shape mismatch from BCE, verify `TACO.get_labels` outputs `agent_label` with length 20.
+
+## 8. Logging files
+
+- `mAP.txt` includes epoch + scalar values.
+- `mAP_report.txt` includes detailed per-class 20-class reports and safe mapping.
+
+## 9. Helpful commands
+
+- Reset code to repo state (safe to run when you want clean start):
+  ```bash
+  cd /network-volume/quankien/Action-slot
+  git checkout -- scripts/train_taco.py datasets/taco.py models/action_slot.py README.md
+  ```
+
+- Run quick small test:
+  ```bash
+  python scripts/train_taco.py --dataset taco --root /home/jovyan/data/taco_dataset --model_name action_slot --backbone x3d --allocated_slot --num_slots 20 --batch_size 1 --epochs 1 --seq_len 16 --channel 256
+  ```
+
+## 10. Citation / original code credit
+
+This repo is adapted from the original Action-slot paper implementation. Keep upstream citation if you use this model for publication.
 
 <sup>1</sup>National Yang Ming Chiao Tung University,  <sup>2</sup>Google
 
@@ -51,13 +153,20 @@ python generate_test_results.py --split [val/test] --cp path_checkpoint --model_
 To participate in the challenge, you only need to compress the generated .pkl file with .zip format and upload it to [eval.ai platform](https://eval.ai/web/challenges/challenge-page/2301/submission).
 
 ## 🌐 Train & Evaluation on TACO
+
+### 20-class Action-only Setting (Refined for TACO)
+This configuration simplifies the original model by focusing exclusively on **action labels (20 classes)** and removing the **object label mixture (64 classes)**.
+
+- **To activate:** Use the `--allocated_slot` flag.
+- **Requirement:** Ensure `num_slots=20` is set in the command-line arguments or experiment setup to match the reduced label set.
+
 Training
 ```
-# Action-slot
-python train_taco.py --dataset taco --root [path_to_TACO] --model_name action_slot --num_slots 64 --bg_slot --bg_mask --action_attn_weight 1 --allocated_slot --bg_attn_weight 0.5
+# Action-slot 20-class
+python train_taco.py --dataset taco --root [path_to_TACO] --model_name action_slot --num_slots 20 --allocated_slot --backbone x3d --bg_slot --bg_mask --action_attn_weight 1 --bg_attn_weight 0.5
 
-# X3D
-python train_taco.py --dataset taco --root [path_to_TACO] --model_name x3d 
+# X3D (multi-label TACO, vẫn dùng 20 class actor)
+python train_taco.py --dataset taco --root [path_to_TACO] --model_name x3d --num_slots 20 --allocated_slot
 ```
 
 Evaluation
