@@ -97,21 +97,28 @@ class TACO(Dataset):
             scenario_path = os.path.join(root,parent_folder,basic,'variant_scenario',variant)
             video_folder_path = os.path.join(scenario_path,'rgb',video_folder)
             if os.path.isdir(video_folder_path):
-                check_data = [os.path.join(video_folder_path,img) for img in os.listdir(video_folder_path) if os.path.isfile(os.path.join(video_folder_path,img))]
-                check_data.sort()
+                img_files = sorted(f for f in os.listdir(video_folder_path) if f.endswith('.jpg'))
+                img_set = set(img_files)
+                check_data = [os.path.join(video_folder_path, img) for img in img_files]
             else:
                 continue
 
             if len(check_data) < 50:
                 continue
 
+            bg_dir = os.path.join(scenario_path, 'mask', 'background')
+            bg_set = set(os.listdir(bg_dir)) if (getattr(args, 'bg_mask', False) and os.path.isdir(bg_dir)) else set()
+            obj_dir = os.path.join(scenario_path, 'mask', 'object')
+            need_obj = getattr(args, 'obj_mask', False) or (getattr(args, 'plot', False) and getattr(args, 'plot_mode', '') == '')
+            obj_set = set(os.listdir(obj_dir)) if (need_obj and os.path.isdir(obj_dir)) else set()
+
             videos = []
             segs = []
             obj_f = []
             idx = []
 
-            start_frame = int(check_data[0].split('/')[-1].split('.')[0])
-            end_frame = int(check_data[-1].split('/')[-1].split('.')[0])
+            start_frame = int(img_files[0].split('.')[0])
+            end_frame = int(img_files[-1].split('.')[0])
             num_frame = end_frame - start_frame + 1
             step = num_frame // self.seq_len
 
@@ -125,17 +132,19 @@ class TACO(Dataset):
                 idx_temp = []
                 obj_temp = []
                 for i in range(start, end_frame+1, step):
-                    imgname = f"{str(i).zfill(8)}.jpg"
-                    segname = f"{str(i).zfill(8)}.png"
-                    boxname = f"{str(i).zfill(8)}.json"
-                    objname = f"{str(i).zfill(8)}.npy"
-                    if os.path.isfile(os.path.join(video_folder_path,imgname)):
-                        videos_temp.append(os.path.join(video_folder_path,imgname))
-                        idx_temp.append(i-start_frame)
-                    if os.path.isfile(os.path.join(scenario_path,'mask','background',segname)):
-                        seg_temp.append(os.path.join(scenario_path,'mask','background',segname))
-                    if os.path.isfile(os.path.join(scenario_path,'mask','object',objname)):
-                        obj_temp.append(os.path.join(scenario_path,'mask','object',objname))
+                    stem = f"{i:08d}"
+                    imgname = f"{stem}.jpg"
+                    if imgname in img_set:
+                        videos_temp.append(os.path.join(video_folder_path, imgname))
+                        idx_temp.append(i - start_frame)
+                    if bg_set:
+                        segname = f"{stem}.png"
+                        if segname in bg_set:
+                            seg_temp.append(os.path.join(bg_dir, segname))
+                    if obj_set:
+                        objname = f"{stem}.npy"
+                        if objname in obj_set:
+                            obj_temp.append(os.path.join(obj_dir, objname))
                     if len(videos_temp) == self.seq_len:
                         break
                 if len(videos_temp) == self.seq_len:
