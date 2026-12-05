@@ -5,3 +5,11 @@
 scripts/.DS_Store
 
 .agent_docs
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Large rolling resume checkpoints (keep on Kaggle/Drive only; push best_model*.pth & logs)
+**/last_checkpoint.pth
+last_checkpoint.pth
