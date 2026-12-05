@@ -72,8 +72,10 @@ def _get_amp_dtype(device, enabled):
         device_type = device.type
     if device_type != 'cuda' or not torch.cuda.is_available():
         return torch.float32
-    # Prefer BF16 on supported GPUs (L4/A100/H100 etc.), fallback to FP16.
-    if torch.cuda.is_bf16_supported():
+    # Prefer BF16 only on Ampere+ (sm_80+, native BF16 Tensor Cores like L4/A100).
+    # Turing GPUs (T4, sm_75) emulate BF16 slowly; use hardware FP16 + GradScaler instead.
+    major, _ = torch.cuda.get_device_capability()
+    if major >= 8 and torch.cuda.is_bf16_supported():
         return torch.bfloat16
     return torch.float16
 
@@ -175,7 +177,7 @@ class Engine(object):
         self.amp_enabled = bool(getattr(args, 'amp', False)) and str(self.device).startswith('cuda') and torch.cuda.is_available()
         self.amp_dtype = _get_amp_dtype(self.device, self.amp_enabled)
         use_scaler = self.amp_enabled and (self.amp_dtype == torch.float16)
-        self.scaler = torch.cuda.amp.GradScaler(enabled=use_scaler)
+        self.scaler = torch.amp.GradScaler('cuda', enabled=use_scaler)
         if self.amp_enabled:
             print(f'[AMP] enabled dtype={self.amp_dtype} scaler={use_scaler} grad_accum={self.grad_accum} grad_clip={self.grad_clip}')
 
@@ -648,10 +650,16 @@ if __name__ == '__main__':
     print('initialize val set')
     val_set = TACO(args=args, split='val')
 
-    dataloader_train = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
-                                  num_workers=args.num_workers, pin_memory=True, drop_last=True)
-    dataloader_val = DataLoader(val_set, batch_size=1, shuffle=False,
-                                num_workers=args.num_workers, pin_memory=True, drop_last=True)
+    dataloader_train = DataLoader(
+        train_set, batch_size=args.batch_size, shuffle=True,
+        num_workers=args.num_workers, pin_memory=True, drop_last=True,
+        persistent_workers=(args.num_workers > 0),
+    )
+    dataloader_val = DataLoader(
+        val_set, batch_size=1, shuffle=False,
+        num_workers=args.num_workers, pin_memory=True, drop_last=True,
+        persistent_workers=(args.num_workers > 0),
+    )
 
     # Model
     model = generate_model(args, num_ego_class, num_actor_class).to(device)
