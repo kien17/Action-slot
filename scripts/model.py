@@ -1,26 +1,32 @@
-﻿import torch
+import torch
 from torch import nn
 import numpy as np
 
+import os
 import sys
-sys.path.append('../models')
+_MODELS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '../models'))
+if _MODELS_DIR not in sys.path:
+    sys.path.insert(0, _MODELS_DIR)
 
-import i3d_kinetics
-import x3d
-import csn
-import mvit
-import slowfast
-import action_slot
-import slot_vps
-import slot_mo
-import slot_savi
-import ARG
-import ORN
-import action_slot_query
-try:
-    import causal_diff_action_slot
-except Exception:
-    causal_diff_action_slot = None
+def _optional_import(name):
+    try:
+        return __import__(name)
+    except Exception:
+        return None
+
+i3d_kinetics = _optional_import('i3d_kinetics')
+x3d = _optional_import('x3d')
+csn = _optional_import('csn')
+mvit = _optional_import('mvit')
+slowfast = _optional_import('slowfast')
+action_slot = _optional_import('action_slot')
+slot_vps = _optional_import('slot_vps')
+slot_mo = _optional_import('slot_mo')
+slot_savi = _optional_import('slot_savi')
+ARG = _optional_import('ARG')
+ORN = _optional_import('ORN')
+action_slot_query = _optional_import('action_slot_query')
+causal_diff_action_slot = _optional_import('causal_diff_action_slot')
 from classifier import Head, Allocated_Head
 
 from timm.models import create_model
@@ -28,7 +34,7 @@ from collections import OrderedDict
 # import videomae.utils as utils
 
 # for registering timm create_model
-import modeling_finetune
+modeling_finetune = _optional_import('modeling_finetune')
 
 
 def _count_params(model):
