@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}/.."
 
 DATA_ROOT="${DATA_ROOT:-/content/taco_dataset}"
-BATCH_SIZE="${BATCH_SIZE:-16}"
+BATCH_SIZE="${BATCH_SIZE:-8}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
 EPOCHS="${EPOCHS:-100}"
 VAL_EVERY="${VAL_EVERY:-5}"
@@ -51,7 +51,7 @@ python train_taco.py \
   --val_every "${VAL_EVERY}" \
   --save_every 5 \
   --lr 5e-4 \
-  --backbone_lr_mult 0.2 \
+  --backbone_lr_mult 1.0 \
   --wd 0.05 \
   --warmup_epochs 5 \
   --amp \

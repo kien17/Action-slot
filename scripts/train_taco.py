@@ -157,7 +157,7 @@ class Engine(object):
 
         # Actor loss selection (ASL supported for allocated-slot multi-label setup)
         self.use_asl = (getattr(args, 'loss_type', 'bce') == 'asl') and (self.criterion.actor_loss_type == 0)
-        self.asl = AsymmetricLoss(gamma_neg=4.0, gamma_pos=0.0, clip=0.05).to(self.device) if self.use_asl else None
+        self.asl = AsymmetricLoss(gamma_neg=2.0, gamma_pos=0.0, clip=0.05).to(self.device) if self.use_asl else None
         if self.use_asl:
             print('[Loss] Using AsymmetricLoss for actor classification (allocated slot mode).')
         else:
@@ -184,9 +184,9 @@ class Engine(object):
         # EMA
         self.ema = None
         if bool(getattr(args, 'use_ema', False)):
-            self.ema = ModelEMA(_unwrap_model(self.model), decay=0.999)
+            self.ema = ModelEMA(_unwrap_model(self.model), decay=0.99)
             self.ema.to(self.device)
-            print('[EMA] enabled (decay=0.999)')
+            print('[EMA] enabled (decay=0.99 with warmup)')
 
         self.cur_epoch = 0
         self.train_loss = []

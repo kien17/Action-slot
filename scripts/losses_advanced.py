@@ -49,7 +49,7 @@ class AsymmetricLoss(nn.Module):
 
     def __init__(
         self,
-        gamma_neg: float = 4.0,
+        gamma_neg: float = 2.0,
         gamma_pos: float = 0.0,
         clip: float = 0.05,
         eps: float = 1e-8,
@@ -110,6 +110,10 @@ class AsymmetricLoss(nn.Module):
         loss = -loss
 
         if self.reduction == "mean":
+            # Official ASL: sum over classes, mean over batch so actor_loss scale (~0.5-1.5)
+            # is not drowned out by ego_loss and attn_loss.
+            if loss.dim() >= 2:
+                return loss.sum(dim=-1).mean()
             return loss.mean()
         if self.reduction == "sum":
             return loss.sum()
@@ -210,7 +214,7 @@ class ModelEMA:
     mode and has gradients disabled.
     """
 
-    def __init__(self, model: nn.Module, decay: float = 0.999, updates: int = 0) -> None:
+    def __init__(self, model: nn.Module, decay: float = 0.99, updates: int = 0) -> None:
         if not (0.0 < decay <= 1.0):
             raise ValueError("decay must be in (0, 1]")
 
@@ -231,7 +235,8 @@ class ModelEMA:
         if model is None:
             model = self._source_model
         self.updates += 1
-        decay = self.decay
+        # Warmup EMA decay so early random weights do not drag EMA down
+        decay = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
 
         model_state = model.state_dict()
         for key, ema_value in self.module.state_dict().items():
