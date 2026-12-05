@@ -9,7 +9,7 @@ tmp
 
 # Python cache
 __pycache__/
-*/__pycache__/
+**/__pycache__/
 *.pyc
 
 # Large rolling resume checkpoints (keep on Kaggle/Drive only; push best_model*.pth & logs)
