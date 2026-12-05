@@ -299,8 +299,11 @@ class Engine(object):
             if is_train and self.use_causal and isinstance(aux, dict) and aux:
                 fac = aux.get('fac', None)
                 cf = aux.get('cf', None)
+                direct_tde = aux.get('direct_tde', None)
                 z_ctx = aux.get('z_ctx', None)
                 s_causal = aux.get('s_causal', None)
+                if direct_tde is not None:
+                    loss = loss + 0.5 * self._compute_actor_loss(direct_tde, batch['actor'])
                 if fac is not None:
                     loss = loss + 0.3 * self._compute_actor_loss(fac, batch['actor'])
                 if cf is not None:

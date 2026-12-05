@@ -1,4 +1,4 @@
-﻿"""
+"""
 CAUSAL_DIFF_ACTION_SLOT: X3D + multi-iter Slot Attention + optional causal
 deconfounding + optional latent slot diffusion + optional counterfactual TDE head.
 
@@ -383,25 +383,18 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
             z_ctx = self.context_fusion(bg_slot, ego_feat)          # [B,D]
             slots_for_head = self.deconfounder(slots_act, z_ctx)     # [B,N,D]
 
-        # Diffusion refiner (operates on causal/refined slots and video features)
+        # Save pre-diffusion causal slots for dual supervision (guarantees strong backbone/causal gradients).
+        slots_pre_diff = slots_for_head
+
+        # Diffusion refiner (leak-free feature-space diffusion conditioned on causal slots & video)
         if self.use_diffusion and self.diffuser is not None:
             if self.training:
-                if targets is None:
-                    # No targets provided: skip diffusion loss but keep forward usable.
-                    diff_loss = slots_for_head.new_zeros(())
-                    s_refined = slots_for_head
-                else:
-                    # targets expected as [B,N] (multi-label) or [B,N,1]
-                    if isinstance(targets, dict):
-                        tgt = targets.get("actor", None)
-                    else:
-                        tgt = targets
-                    s_refined, diff_loss = self.diffuser.forward_train(slots_for_head, f_3d, tgt)
+                s_refined, diff_loss = self.diffuser.forward_train(slots_for_head, f_3d, targets=None)
                 self.last_diff_loss = diff_loss
                 slots_for_head = s_refined
             else:
                 preds = self.diffuser.forward_eval(slots_for_head, f_3d)
-                # Ensemble: average refined slots (stable, cheap) then classify once.
+                # Ensemble: average refined slots then classify once.
                 slots_for_head = torch.stack(preds, dim=0).mean(dim=0)
                 self.last_diff_loss = slots_for_head.new_zeros(())
 
@@ -409,10 +402,14 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         if self.use_causal and self.tde_head is not None and z_ctx is not None:
             tde_out = self.tde_head(slots_for_head, z_ctx)
             actor_logits = tde_out["tde"]
+            direct_tde = None
+            if self.training and self.use_diffusion and self.diffuser is not None:
+                direct_tde = self.tde_head(slots_pre_diff, z_ctx)["tde"]
             self.last_aux = {
                 "fac": tde_out["fac"],
                 "cf": tde_out["cf"],
                 "tde": tde_out["tde"],
+                "direct_tde": direct_tde,
                 "z_ctx": z_ctx,
                 "s_causal": slots_for_head,
             }

@@ -375,13 +375,10 @@ class SlotDiffusionRefiner(nn.Module):
         self.out_norm = nn.LayerNorm(dim)
         self.out_proj = nn.Linear(dim, dim)
 
-        # Lightweight label prototype conditioner (for building training targets).
-        # Only 2 * N * D = 32K params for N=64,D=256.
-        self.pos_proto = nn.Parameter(torch.zeros(1, num_slots, dim))
-        self.neg_proto = nn.Parameter(torch.zeros(1, num_slots, dim))
-        nn.init.normal_(self.pos_proto, std=0.02)
-        nn.init.normal_(self.neg_proto, std=0.02)
-        self.target_scale = 0.5
+        # Lightweight residual diffusion settings (leak-free feature-space diffusion).
+        # Use moderate-to-high noise range t in [0, max_noise_t) matching SDEdit DDIM eval.
+        self.max_noise_t = min(500, self.timesteps)
+        self.cond_drop_prob = 0.2
 
         # Pool video features before cross-attention: [B,T,H,W,D] -> [B,t',h',w',D]
         # For (16,8,24) this yields (8,4,12)=384 tokens.
@@ -389,7 +386,7 @@ class SlotDiffusionRefiner(nn.Module):
 
     @property
     def device(self) -> torch.device:
-        return self.pos_proto.device
+        return self.out_proj.weight.device
 
     def _pool_video(self, f_3d: torch.Tensor) -> torch.Tensor:
         """Pool and flatten video features to tokens.
@@ -408,41 +405,23 @@ class SlotDiffusionRefiner(nn.Module):
         x = x.view(x.shape[0], -1, x.shape[-1])
         return self.video_proj(x)
 
-    def _build_target(self, s_causal: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        """Build a clean diffusion target from causal slots and binary labels.
-
-        targets: [B, N] (multi-label 0/1 or probabilities).
-        Target is detached so diffusion learns the denoising objective without
-        leaking label gradients through the target path.
-        """
-        y = targets
-        if y.dim() > 2:
-            y = y.view(y.shape[0], -1)
-        y = y.to(device=s_causal.device, dtype=s_causal.dtype)
-        if y.shape[-1] != self.num_slots:
-            raise ValueError(
-                f"targets last dim must equal num_slots={self.num_slots}, got {tuple(y.shape)}"
-            )
-        y = y.unsqueeze(-1)  # [B,N,1]
-        # Unit-normalize prototypes and detach target to prevent trivial collapse to 0 under MSE.
-        pos_p = F.normalize(self.pos_proto.float(), dim=-1).to(s_causal.dtype)
-        neg_p = F.normalize(self.neg_proto.float(), dim=-1).to(s_causal.dtype)
-        proto = y * pos_p + (1.0 - y) * neg_p
-        target = (s_causal.detach() + self.target_scale * proto).detach()
-        return target
-
     def _denoise(
         self,
         x_t: torch.Tensor,
         t: torch.Tensor,
         s_causal: torch.Tensor,
         f_3d: torch.Tensor,
+        v_tokens: torch.Tensor | None = None,
+        cond_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Predict x0 from noisy slots x_t."""
+        """Predict clean refined slots x0 from noisy slots x_t (0% label leakage)."""
         t_emb = self.time_embed(t)  # [B,D]
-        # Residual conditioning from causal slots.
-        h = x_t + self.cond_proj(s_causal)
-        v_tokens = self._pool_video(f_3d)
+        cond = self.cond_proj(s_causal)
+        if cond_scale is not None:
+            cond = cond * cond_scale
+        h = x_t + cond
+        if v_tokens is None:
+            v_tokens = self._pool_video(f_3d)
 
         for block in self.blocks:
             h = block(h, t_emb, v_tokens)
@@ -453,14 +432,15 @@ class SlotDiffusionRefiner(nn.Module):
         return x0_pred
 
     def forward_train(
-        self, s_causal: torch.Tensor, f_3d: torch.Tensor, targets: torch.Tensor
+        self, s_causal: torch.Tensor, f_3d: torch.Tensor, targets: torch.Tensor | None = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Training pass: sample timestep, diffuse target, predict x0, return MSE loss.
+        """Leak-free training pass: diffuse clean causal slot features (never labels y),
+        denoise using Self-Attn [64x64] + Cross-Attn [64x384] to video f_3d.
 
         Args:
             s_causal: [B, N, D]
             f_3d: [B, T, H, W, D]
-            targets: [B, N]
+            targets: unused (kept in signature for interface compatibility; zero label leakage)
         Returns:
             s_0_pred: [B, N, D]
             diff_mse_loss: scalar tensor
@@ -470,36 +450,43 @@ class SlotDiffusionRefiner(nn.Module):
         B = s_causal.shape[0]
         device = s_causal.device
 
-        s_target = self._build_target(s_causal, targets)
+        # Target is clean detached causal slot features — contains ZERO ground-truth labels y.
+        s_target = s_causal.detach()
 
-        # Sample timesteps uniformly.
-        t = torch.randint(0, self.timesteps, (B,), device=device, dtype=torch.long)
+        # Sample timesteps in [1, max_noise_t) matching SDEdit eval distribution.
+        t = torch.randint(1, max(2, self.max_noise_t), (B,), device=device, dtype=torch.long)
         noise = torch.randn_like(s_target)
         s_t = self.schedule.q_sample(s_target, t, noise)
 
-        # x0 prediction.
-        s0_pred = self._denoise(s_t, t, s_causal, f_3d)
+        # Condition dropout forces denoiser to rely on video cross-attn & inter-slot self-attn.
+        if self.training and self.cond_drop_prob > 0.0:
+            keep = (torch.rand((B, 1, 1), device=device) >= self.cond_drop_prob).to(s_causal.dtype)
+        else:
+            keep = None
 
-        # MSE on x0 (compute in float for BF16 safety).
+        # x0 prediction.
+        s0_pred = self._denoise(s_t, t, s_causal, f_3d, cond_scale=keep)
+
+        # Latent denoising MSE regularizer (FP32 for AMP safety).
         loss = F.mse_loss(s0_pred.float(), s_target.float())
         return s0_pred, loss
 
     def _ddim_timesteps(self, steps: int, device: torch.device) -> List[int]:
         steps = max(1, int(steps))
-        # Even spacing in [0, T-1], descending (high noise -> low noise).
-        ts = torch.linspace(self.timesteps - 1, 0, steps, device=device)
+        t_start = max(1, self.max_noise_t - 1)
+        # Even spacing in [0, t_start], descending (high noise -> low noise).
+        ts = torch.linspace(t_start, 0, steps, device=device)
         ts_list = [int(x.item()) for x in ts]
         # Deduplicate while preserving order.
         seen = set()
         ordered: List[int] = []
         for t in ts_list:
-            t = max(0, min(self.timesteps - 1, t))
+            t = max(0, min(t_start, t))
             if t not in seen:
                 seen.add(t)
                 ordered.append(t)
         if not ordered:
-            ordered = [self.timesteps - 1]
-        # Ensure we start from high noise.
+            ordered = [t_start]
         if ordered[0] < ordered[-1]:
             ordered = list(reversed(ordered))
         return ordered
@@ -508,7 +495,7 @@ class SlotDiffusionRefiner(nn.Module):
     def forward_eval(
         self, s_causal: torch.Tensor, f_3d: torch.Tensor
     ) -> List[torch.Tensor]:
-        """DDIM sampling with `ensemble` trajectories.
+        """SDEdit-style DDIM refinement with `ensemble` trajectories (train-eval matched).
 
         Args:
             s_causal: [B, N, D]
@@ -522,28 +509,26 @@ class SlotDiffusionRefiner(nn.Module):
         device = s_causal.device
         results: List[torch.Tensor] = []
         t_schedule = self._ddim_timesteps(self.ddim_steps, device)
+        t_init = torch.full((B,), int(t_schedule[0]), device=device, dtype=torch.long)
+
+        # Precompute pooled video tokens once across all DDIM steps & trajectories.
+        v_tokens = self._pool_video(f_3d)
 
         for _ in range(max(1, int(self.ensemble))):
-            x_t = torch.randn_like(s_causal)
+            # Start from diffused causal slots at t_start (exact match to training q_sample).
+            x_t = self.schedule.q_sample(s_causal, t_init, torch.randn_like(s_causal))
             for i, t_val in enumerate(t_schedule):
                 t = torch.full((B,), int(t_val), device=device, dtype=torch.long)
                 t_prev_val = t_schedule[i + 1] if i + 1 < len(t_schedule) else -1
                 t_prev = torch.full(
                     (B,), int(t_prev_val), device=device, dtype=torch.long
                 )
-                x0_pred = self._denoise(x_t, t, s_causal, f_3d)
+                x0_pred = self._denoise(x_t, t, s_causal, f_3d, v_tokens=v_tokens)
                 if not torch.isfinite(x0_pred).all():
                     x0_pred = torch.nan_to_num(x0_pred, nan=0.0, posinf=1e4, neginf=-1e4)
                 x_t = self.schedule.ddim_step(x_t, x0_pred, t, t_prev, eta=0.0)
 
-            # Final prediction at t=0 for cleanliness.
-            t0 = torch.zeros((B,), device=device, dtype=torch.long)
-            x0_final = self._denoise(x_t, t0, s_causal, f_3d)
-            if not torch.isfinite(x0_final).all():
-                x0_final = torch.nan_to_num(
-                    x0_final, nan=0.0, posinf=1e4, neginf=-1e4
-                )
-            results.append(x0_final)
+            results.append(x0_pred)
 
         return results
 

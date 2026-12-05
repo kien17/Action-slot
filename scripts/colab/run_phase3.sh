@@ -44,7 +44,7 @@ python train_taco.py \
   --diff_steps 1000 \
   --ddim_steps 6 \
   --diff_ensemble 3 \
-  --diff_loss_weight 0.5 \
+  --diff_loss_weight 0.1 \
   --batch_size "${BATCH_SIZE}" \
   --grad_accum "${GRAD_ACCUM}" \
   --epochs "${EPOCHS}" \
