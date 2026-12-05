@@ -12,7 +12,8 @@ from math import ceil
 from ptflops import get_model_complexity_info
 
 class SlotAttention(nn.Module):
-    def __init__(self, num_slots, dim, num_actor_class=64, eps=1e-8, input_dim=64, resolution=[16, 8, 24], allocated_slot=True):
+    def __init__(self, num_slots, dim, num_actor_class=64, eps=1e-8, input_dim=64, resolution=[16, 8, 24], allocated_slot=True,
+                 slot_iters=1, learnable_slots=False, return_bg_slot=False):
         super().__init__()
         self.dim = dim
         self.num_slots = num_slots
@@ -21,10 +22,17 @@ class SlotAttention(nn.Module):
         self.eps = eps
         self.scale = dim ** -0.5
         self.resolution = resolution
-        self.slots_mu = nn.Parameter(torch.randn(1, 1, dim)).cuda()
-        self.slots_sigma = torch.randn(1, 1, dim).cuda()
-        self.slots_sigma = nn.Parameter(self.slots_sigma.absolute())
+        # New options. Defaults reproduce the original single-iteration module.
+        self.slot_iters = int(slot_iters)
+        self.learnable_slots = bool(learnable_slots)
+        self.return_bg_slot = bool(return_bg_slot)
+        if self.slot_iters < 1:
+            raise ValueError("slot_iters must be >= 1")
 
+        # Never hard-code .cuda() here: the module must work on any device and
+        # must be movable with a plain ``model.to(device)``.
+        self.slots_mu = nn.Parameter(torch.randn(1, 1, dim))
+        self.slots_sigma = nn.Parameter(torch.randn(1, 1, dim).absolute())
 
         self.FC1 = nn.Linear(dim, dim)
         self.FC2 = nn.Linear(dim, dim)
@@ -42,14 +50,26 @@ class SlotAttention(nn.Module):
         self.norm_slots  = nn.LayerNorm(dim)
         self.norm_pre_ff = nn.LayerNorm(dim)
 
-        mu = self.slots_mu.expand(1, self.num_slots, -1)
-        sigma = self.slots_sigma.expand(1, self.num_slots, -1)
-        slots = torch.normal(mu, sigma)
         self.pool = nn.AdaptiveAvgPool1d(1)
         self.pe = SoftPositionEmbed3D(dim, [resolution[0], resolution[1], resolution[2]])
 
-        slots = slots.contiguous()
-        self.register_buffer("slots", slots)
+        if self.learnable_slots:
+            # Learnable slots are optimised jointly with the rest of the model.
+            self.slots = nn.Parameter(torch.randn(1, self.num_slots, dim) * 0.02)
+        else:
+            mu = self.slots_mu.expand(1, self.num_slots, -1)
+            sigma = self.slots_sigma.expand(1, self.num_slots, -1)
+            slots = torch.normal(mu, sigma)
+            slots = slots.contiguous()
+            self.register_buffer("slots", slots)
+
+    def _set_slots(self, slots):
+        """Store ``slots`` as a parameter or a buffer depending on the mode."""
+        if self.learnable_slots:
+            self.slots = nn.Parameter(slots)
+        else:
+            self.register_buffer("slots", slots)
+
     def extend_slots(self):
         mu = self.slots_mu.expand(1, 29, -1)
         sigma = self.slots_sigma.expand(1, 29, -1)
@@ -57,7 +77,7 @@ class SlotAttention(nn.Module):
         slots = slots.contiguous()
 
         slots = torch.cat((self.slots[:, :-1, :], slots[:, :, :], torch.reshape(self.slots[:, -1, :], (1, 1, -1))), 1)
-        self.register_buffer("slots", slots)
+        self._set_slots(slots)
 
     def extract_slots_for_oats(self):
 
@@ -73,11 +93,10 @@ class SlotAttention(nn.Module):
             ]
         slots = tuple([torch.reshape(self.slots[:, idx, :], (1, 1, -1)) for idx in oats_slot_idx])
         slots = torch.cat(slots, 1)
-        self.register_buffer("slots", slots)
+        self._set_slots(slots)
 
     # def extract_slots_for_nuscenes(self):
     #     slots = torch.cat((self.slots[:, :24, :], slots[:, 33:34, :], self.slots[:, -17:, :]), 1)
-        self.register_buffer("slots", slots)
     def get_3d_slot(self, slots, inputs):
         b, l, h, w, d = inputs.shape
         inputs = self.pe(inputs)
@@ -88,32 +107,59 @@ class SlotAttention(nn.Module):
         inputs = F.relu(inputs)
         inputs = self.FC2(inputs)
 
-        slots_prev = slots
-
         b, n, d = inputs.shape
         inputs = self.norm_input(inputs)
         k, v = self.to_k(inputs), self.to_v(inputs)
-        slots = self.norm_slots(slots)
-        q = self.to_q(slots)
-        dots = torch.einsum('bid,bjd->bij', q, k) * self.scale
-        attn_ori = dots.softmax(dim=1) + self.eps
-        attn = attn_ori / attn_ori.sum(dim=-1, keepdim=True)
-        slots = torch.einsum('bjd,bij->bid', v, attn)
 
-        slots = slots.reshape(b, -1, d)
-        if self.allocated_slot:
-            slots = slots[:, :self.num_actor_class, :]
+        if self.slot_iters <= 1:
+            # Original single-iteration path, kept numerically equivalent so
+            # existing checkpoints and the default configuration still work.
+            slots = self.norm_slots(slots)
+            q = self.to_q(slots)
+            dots = torch.einsum('bid,bjd->bij', q, k) * self.scale
+            attn_ori = dots.softmax(dim=1) + self.eps
+            attn = attn_ori / attn_ori.sum(dim=-1, keepdim=True)
+            slots = torch.einsum('bjd,bij->bid', v, attn)
+            slots = slots + self.fc2(F.relu(self.fc1(self.norm_pre_ff(slots))))
         else:
-            slots = slots[:, :self.num_slots, :]
-        slots = slots + self.fc2(F.relu(self.fc1(self.norm_pre_ff(slots))))
+            # Multi-iteration slot attention: refine the slots with a GRU and a
+            # residual feed-forward block for ``slot_iters`` steps.
+            for _ in range(self.slot_iters):
+                slots_prev = slots
+                slots_norm = self.norm_slots(slots)
+                q = self.to_q(slots_norm)
+                dots = torch.einsum('bid,bjd->bij', q, k) * self.scale
+                attn_ori = dots.softmax(dim=1) + self.eps
+                attn = attn_ori / attn_ori.sum(dim=-1, keepdim=True)
+                updates = torch.einsum('bjd,bij->bid', v, attn)
+                # ``nn.GRUCell`` does not take part in autocast, so feed it
+                # tensors whose dtype matches its own weights. This keeps the
+                # module stable under BF16 autocast on both CPU and CUDA.
+                gru_dtype = next(self.gru.parameters()).dtype
+                gru_out = self.gru(
+                    updates.reshape(-1, d).to(gru_dtype),
+                    slots_prev.reshape(-1, d).to(gru_dtype),
+                ).reshape(b, -1, d)
+                slots = gru_out.to(updates.dtype)
+                slots = slots + self.fc2(F.relu(self.fc1(self.norm_pre_ff(slots))))
         return slots, attn_ori
 
-    def forward(self, inputs, num_slots = None):
+    def forward(self, inputs, num_slots=None):
         b, nf, h, w, d = inputs.shape
-        slots = self.slots.expand(b,-1,-1)
-        slots_out, attns = self.get_3d_slot(slots, inputs)
-        # b, n, c
-        return slots_out, attns
+        slots = self.slots.expand(b, -1, -1)
+        slots, attns = self.get_3d_slot(slots, inputs)
+
+        # Slots are refined as a whole; only the output is trimmed. This keeps
+        # the background slot available for the optional background return.
+        if self.allocated_slot:
+            slots_act = slots[:, :self.num_actor_class, :]
+        else:
+            slots_act = slots[:, :self.num_slots, :]
+
+        if self.return_bg_slot:
+            bg_slot = slots[:, -1:, :]
+            return slots_act, bg_slot, attns
+        return slots_act, attns
 
 
 def build_3d_grid(resolution):

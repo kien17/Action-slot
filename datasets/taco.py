@@ -12,6 +12,7 @@ import sys
 import json 
 import random
 import torchvision.transforms as transforms
+import torchvision.transforms.functional as TF
 
 class TACO(Dataset):
 
@@ -335,10 +336,83 @@ class TACO(Dataset):
                         data['obj_masks'].append(get_obj_mask(obj_masks_list[i]))
         if self.args.plot:
             data['raw'] = to_np_no_norm(data['raw'])
-    
+
+        # Apply one shared set of ColorJitter parameters to the whole clip so
+        # that the 16 frames stay photometrically consistent (important for
+        # optical-flow-like reasoning and spatial left/right labels).
+        if self.split == 'train' and getattr(self.args, 'video_aug', False):
+            data['videos'] = apply_consistent_color_jitter(data['videos'])
+
         data['videos'] = to_np(data['videos'], self.args.model_name, self.args.backbone)
         data['bg_seg'] = to_np_no_norm(data['bg_seg'])
         return data
+
+
+def apply_consistent_color_jitter(images, brightness=0.4, contrast=0.4,
+                                  saturation=0.4, hue=0.1):
+    """Apply the same ColorJitter parameters to every frame in a clip.
+
+    Args:
+        images: List of PIL images (the 16 frames of one video).
+        brightness, contrast, saturation, hue: Jitter magnitudes, matching the
+            semantics of ``torchvision.transforms.ColorJitter``.
+
+    Returns:
+        A new list of jittered PIL images. The input list is not modified.
+    """
+    if not images:
+        return images
+
+    def _sample(name, value):
+        # Mirror torchvision: either a single magnitude (factor sampled from
+        # [1 - m, 1 + m]) or an explicit (min, max) tuple.
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple)):
+            lo, hi = float(value[0]), float(value[1])
+        else:
+            value = float(value)
+            if value <= 0:
+                return None
+            if name == 'hue':
+                lo, hi = -value, value
+            else:
+                lo, hi = max(0.0, 1.0 - value), 1.0 + value
+        return random.uniform(lo, hi)
+
+    factors = {}
+    order = []
+    for name, value in (('brightness', brightness),
+                        ('contrast', contrast),
+                        ('saturation', saturation),
+                        ('hue', hue)):
+        factor = _sample(name, value)
+        if factor is not None:
+            factors[name] = factor
+            order.append(name)
+
+    if not order:
+        return images
+
+    # Mirror torchvision's ColorJitter, which applies the operations in a
+    # random order. The sampled factors are shared by all frames.
+    random.shuffle(order)
+
+    jittered = []
+    for image in images:
+        out = image
+        for name in order:
+            factor = factors[name]
+            if name == 'brightness':
+                out = TF.adjust_brightness(out, factor)
+            elif name == 'contrast':
+                out = TF.adjust_contrast(out, factor)
+            elif name == 'saturation':
+                out = TF.adjust_saturation(out, factor)
+            elif name == 'hue':
+                out = TF.adjust_hue(out, factor)
+        jittered.append(out)
+    return jittered
 
 
 def get_obj_mask(obj_path):
