@@ -1,9 +1,14 @@
+import os
 import sys
-sys.path.append('../')
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.abspath(os.path.join(_SCRIPTS_DIR, '..'))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(1, _SCRIPTS_DIR)
 
 import argparse
 import json
-import os
 from tqdm import tqdm
 from PIL import Image
 import numpy as np
