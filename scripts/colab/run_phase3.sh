@@ -7,12 +7,15 @@ cd "${SCRIPT_DIR}/.."
 DATA_ROOT="${DATA_ROOT:-/content/taco_dataset}"
 BATCH_SIZE="${BATCH_SIZE:-8}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
-EPOCHS="${EPOCHS:-100}"
+EPOCHS="${EPOCHS:-60}"
 VAL_EVERY="${VAL_EVERY:-5}"
 NUM_WORKERS="${NUM_WORKERS:-4}"
 DIFF_LAYERS="${DIFF_LAYERS:-2}"
+MIXUP_ALPHA="${MIXUP_ALPHA:-0.3}"
+LABEL_SMOOTH="${LABEL_SMOOTH:-0.05}"
+MULTI_CLIP="${MULTI_CLIP:-3}"
 TS="$(date +%d%m%Y_%H%M)"
-EXP_NAME="${EXP_NAME:-phase3_causal_diff_L${DIFF_LAYERS}_64c_${TS}}"
+EXP_NAME="${EXP_NAME:-phase3v2_causal_diff_L${DIFF_LAYERS}_64c_${TS}}"
 RESUME_ARG=""
 if [ -n "${RESUME_PATH:-}" ]; then
   RESUME_ARG="--resume ${RESUME_PATH}"
@@ -35,16 +38,19 @@ python train_taco.py \
   --loss_type asl \
   --use_ema \
   --video_aug \
+  --mixup_alpha "${MIXUP_ALPHA}" \
+  --label_smooth "${LABEL_SMOOTH}" \
   --use_causal \
   --num_confounders 32 \
-  --tde_alpha 0.3 \
-  --causal_inv_weight 0.15 \
+  --tde_alpha 0.2 \
+  --causal_inv_weight 0.5 \
   --use_diffusion \
   --diff_layers "${DIFF_LAYERS}" \
   --diff_steps 1000 \
   --ddim_steps 6 \
   --diff_ensemble 3 \
   --diff_loss_weight 0.1 \
+  --multi_clip_eval "${MULTI_CLIP}" \
   --batch_size "${BATCH_SIZE}" \
   --grad_accum "${GRAD_ACCUM}" \
   --epochs "${EPOCHS}" \
@@ -52,7 +58,7 @@ python train_taco.py \
   --save_every 5 \
   --lr 5e-4 \
   --backbone_lr_mult 1.0 \
-  --wd 0.05 \
+  --wd 0.08 \
   --warmup_epochs 5 \
   --amp \
   --grad_clip 1.0 \

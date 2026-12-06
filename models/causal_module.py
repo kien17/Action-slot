@@ -23,10 +23,48 @@ import torch.nn.functional as F
 
 __all__ = [
     "ContextFusion",
+    "EgoFiLMConditioner",
     "ConfounderBank",
     "BackdoorDeconfounder",
     "CounterfactualTDEHead",
+    "slot_orthogonality_loss",
 ]
+
+
+class EgoFiLMConditioner(nn.Module):
+    """Condition 64 action slots on ego-vehicle motion as physical reference frame.
+
+    Uses zero-initialized FiLM (gamma, beta) so training starts as identity and
+    smoothly injects camera-motion context without subtracting ego cues as noise.
+    """
+
+    def __init__(self, ego_dim: int = 128, slot_dim: int = 256):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(ego_dim, slot_dim),
+            nn.LayerNorm(slot_dim),
+            nn.GELU(),
+            nn.Linear(slot_dim, slot_dim * 2),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, s_act: torch.Tensor, f_ego: torch.Tensor) -> torch.Tensor:
+        gb = self.net(f_ego).unsqueeze(1)  # [B, 1, 2*D]
+        gamma, beta = gb.chunk(2, dim=-1)
+        return s_act * (1.0 + gamma) + beta
+
+
+def slot_orthogonality_loss(slots: torch.Tensor) -> torch.Tensor:
+    """Inter-agent disentanglement loss: penalizes off-diagonal cosine similarity
+    between the N action slots so different agent classes (c/b/p) stay separated.
+    """
+    s_norm = F.normalize(slots.float(), dim=-1)  # [B, N, D]
+    gram = torch.bmm(s_norm, s_norm.transpose(1, 2))  # [B, N, N]
+    n = gram.size(1)
+    eye = torch.eye(n, device=gram.device, dtype=gram.dtype).unsqueeze(0)
+    off_diag = (gram - eye) * (1.0 - eye)
+    return (off_diag ** 2).sum(dim=(1, 2)).mean() / max(1, n * (n - 1))
 
 
 class ContextFusion(nn.Module):
@@ -283,20 +321,23 @@ class _AllocatedSlotHead(nn.Module):
 
 
 class CounterfactualTDEHead(nn.Module):
-    """Counterfactual Total Direct Effect (TDE) classification head.
+    """Counterfactual Total Direct Effect (TDE) head (v2: fixed-alpha, zero shortcut stealing).
 
-    ``fac`` is the factual logits, ``cf`` is the counterfactual logits computed
-    with a batch/EMA mean slot, and ``tde = fac - alpha * cf``.
-
-    During evaluation the mean slot comes from an EMA buffer, which makes the
-    head stable even with ``batch_size == 1``.
+    Fixes the v1 failure mode where learnable alpha collapsed to 0 and ctx_mlp stole
+    classification work from slot_head:
+      - Primary branch `y_slot = slot_head(s)` is trained directly with NO ctx_mlp added,
+        forcing the 64 action slots to learn 100% of visual recognition.
+      - Auxiliary branch `y_bg_bias = ctx_mlp(z_bg.detach())` estimates the pure
+        Town/background shortcut without corrupting S_bg or stealing gradients.
+      - At eval time, centered TDE subtraction uses a FIXED intervention strength `alpha`:
+          y_tde = y_slot - alpha * (y_bg_bias - ema_bg_bias)
     """
 
     def __init__(
         self,
         dim: int = 256,
         num_actor_class: int = 64,
-        init_alpha: float = 0.3,
+        init_alpha: float = 0.2,
         mean_momentum: float = 0.99,
         ctx_hidden: int | None = None,
     ):
@@ -309,48 +350,48 @@ class CounterfactualTDEHead(nn.Module):
         self.dim = dim
         self.num_actor_class = num_actor_class
         self.mean_momentum = mean_momentum
+        # Fixed intervention strength (NOT a trainable nn.Parameter so training bias
+        # cannot push alpha to 0).
+        self.alpha = float(max(0.0, min(1.0, init_alpha)))
 
         hidden = dim // 2 if ctx_hidden is None else ctx_hidden
         if hidden <= 0:
             raise ValueError(f"ctx_hidden must be positive, got {hidden}")
 
-        # Standard allocated head: one logit per action slot.
+        # Standard allocated head: one logit per action slot (PRIMARY branch).
         self.slot_head = _AllocatedSlotHead(dim, num_actor_class)
 
-        # Compact context bias branch: Z_ctx -> [B, N].
+        # Compact background-only bias estimator: S_bg.detach() -> [B, N].
         self.ctx_mlp = nn.Sequential(
             nn.Linear(dim, hidden),
             nn.GELU(),
             nn.Linear(hidden, num_actor_class),
         )
 
-        # Learnable intervention strength, clamped to [0, 1] at use time.
-        self.alpha = nn.Parameter(torch.tensor(float(init_alpha)))
-
-        # FP32 running mean slot (averaged over the batch); used for
-        # counterfactual inference in eval, where B may be 1.
+        # FP32 running mean of background bias logits for centered TDE subtraction at eval.
         self.register_buffer(
-            "ema_mean_slot",
-            torch.zeros(1, num_actor_class, dim, dtype=torch.float32),
+            "ema_bg_bias",
+            torch.zeros(1, num_actor_class, dtype=torch.float32),
         )
+        self.register_buffer("bias_initialized", torch.tensor(False))
 
-    def _update_mean_slot(self, slots: torch.Tensor) -> None:
+    def _update_bg_bias(self, y_bg: torch.Tensor) -> None:
         with torch.no_grad():
-            batch_mean = slots.detach().float().mean(dim=0, keepdim=True)
-            running = self.ema_mean_slot.float().mul(self.mean_momentum)
-            running = running.add(batch_mean, alpha=1.0 - self.mean_momentum)
-            # ``copy_`` casts back to the buffer dtype (BF16-safe).
-            self.ema_mean_slot.copy_(running)
+            batch_mean = y_bg.detach().float().mean(dim=0, keepdim=True)
+            if not bool(self.bias_initialized.item()):
+                self.ema_bg_bias.copy_(batch_mean)
+                self.bias_initialized.fill_(True)
+            else:
+                running = self.ema_bg_bias.float().mul(self.mean_momentum)
+                running = running.add(batch_mean, alpha=1.0 - self.mean_momentum)
+                self.ema_bg_bias.copy_(running)
 
     def forward(
         self,
         s: torch.Tensor,
-        z_ctx: torch.Tensor,
+        z_bg: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """Return a dict with ``tde``, ``fac`` and ``cf`` logits.
-
-        Each returned tensor has shape ``[B, num_actor_class]``.
-        """
+        """Return dict with `tde`, `fac` (== y_slot), and `cf` (== y_bg_bias)."""
         if s.dim() != 3 or s.size(-1) != self.dim:
             raise ValueError(
                 f"s must be [B, N, {self.dim}], got {tuple(s.shape)}"
@@ -359,28 +400,22 @@ class CounterfactualTDEHead(nn.Module):
             raise ValueError(
                 f"s must contain {self.num_actor_class} slots, got {s.size(1)}"
             )
-        if z_ctx.dim() != 2 or z_ctx.size(-1) != self.dim:
+        if z_bg.dim() == 3 and z_bg.size(1) == 1:
+            z_bg = z_bg.squeeze(1)
+        if z_bg.dim() != 2 or z_bg.size(-1) != self.dim:
             raise ValueError(
-                f"z_ctx must be [B, {self.dim}], got {tuple(z_ctx.shape)}"
+                f"z_bg must be [B, {self.dim}], got {tuple(z_bg.shape)}"
             )
 
-        y_slot = self.slot_head(s)                  # [B, N]
-        y_ctx = self.ctx_mlp(z_ctx)                 # [B, N]
-
-        y_fac = y_slot + y_ctx                      # [B, N]
+        y_slot = self.slot_head(s)                 # [B, N] — primary visual logits
+        y_bg_bias = self.ctx_mlp(z_bg.detach())    # [B, N] — pure Town/background bias
 
         if self.training:
-            self._update_mean_slot(s)
-            mean_slot = s.detach().mean(dim=0, keepdim=True)
+            self._update_bg_bias(y_bg_bias)
+            # During training, train y_slot directly so ctx_mlp can NEVER steal gradients.
+            y_tde = y_slot
         else:
-            mean_slot = self.ema_mean_slot.to(
-                device=s.device, dtype=s.dtype
-            )
+            centered_bias = y_bg_bias - self.ema_bg_bias.to(device=y_slot.device, dtype=y_slot.dtype)
+            y_tde = y_slot - self.alpha * centered_bias
 
-        y_cf = self.slot_head(mean_slot) + y_ctx     # [1, N] + [B, N]
-        y_cf = y_cf.expand_as(y_fac)
-
-        alpha = self.alpha.clamp(0.0, 1.0).to(dtype=y_fac.dtype)
-        y_tde = y_fac - alpha * y_cf
-
-        return {"tde": y_tde, "fac": y_fac, "cf": y_cf}
+        return {"tde": y_tde, "fac": y_slot, "cf": y_bg_bias}

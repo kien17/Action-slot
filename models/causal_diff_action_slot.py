@@ -18,7 +18,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from classifier import Allocated_Head, Head
-from causal_module import BackdoorDeconfounder, ContextFusion, CounterfactualTDEHead
+from causal_module import (
+    BackdoorDeconfounder,
+    ContextFusion,
+    CounterfactualTDEHead,
+    EgoFiLMConditioner,
+    slot_orthogonality_loss,
+)
 from slot_diffusion import SlotDiffusionRefiner
 try:
     from dino_backbone import DinoTemporalBackbone
@@ -273,11 +279,11 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         else:
             self.head = Head(self.slot_dim, num_ego_class, num_actor_class + 1, self.ego_c)
 
-        # Causal modules
+        # Causal modules (v2: Ego FiLM conditioning + S_bg-only Backdoor + Fixed-alpha TDE)
         if self.use_causal:
             num_confounders = int(getattr(args, "num_confounders", 32))
-            tde_alpha = float(getattr(args, "tde_alpha", 0.3))
-            self.context_fusion = ContextFusion(bg_dim=self.slot_dim, ego_dim=self.ego_c, out_dim=self.slot_dim)
+            tde_alpha = float(getattr(args, "tde_alpha", 0.2))
+            self.ego_film = EgoFiLMConditioner(ego_dim=self.ego_c, slot_dim=self.slot_dim)
             self.deconfounder = BackdoorDeconfounder(
                 dim=self.slot_dim,
                 num_heads=4,
@@ -291,7 +297,7 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
                 mean_momentum=0.99,
             )
         else:
-            self.context_fusion = None
+            self.ego_film = None
             self.deconfounder = None
             self.tde_head = None
 
@@ -394,16 +400,15 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         z_ctx = None
         tde_out = None
 
-        # Causal deconfounding + TDE head
+        # Causal v2: Ego FiLM conditioning (good physical reference) + S_bg-only Backdoor deconfounding
         if self.use_causal:
             if bg_slot is None:
-                # Fallback: use mean of slots as context if bg slot unavailable.
                 bg_slot = slots_act.mean(dim=1, keepdim=True)
             if ego_feat is None:
-                # Should not happen for TACO (num_ego_class!=0) but keep safe.
                 ego_feat = torch.zeros(batch_size, self.ego_c, device=slots_act.device, dtype=slots_act.dtype)
-            z_ctx = self.context_fusion(bg_slot, ego_feat)          # [B,D]
-            slots_for_head = self.deconfounder(slots_act, z_ctx)     # [B,N,D]
+            slots_ego = self.ego_film(slots_act, ego_feat)           # [B,N,D] — condition on ego motion
+            z_ctx = bg_slot.squeeze(1)                               # [B,D]   — pure Town/road background confounder
+            slots_for_head = self.deconfounder(slots_ego, z_ctx)     # [B,N,D] — remove Town appearance bias
 
         # Save pre-diffusion causal slots for dual supervision (guarantees strong backbone/causal gradients).
         slots_pre_diff = slots_for_head
@@ -432,6 +437,7 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
                 "cf": tde_out["cf"],
                 "tde": tde_out["tde"],
                 "direct_tde": direct_tde,
+                "ortho_loss": slot_orthogonality_loss(slots_for_head) if self.training else None,
                 "z_ctx": z_ctx,
                 "s_causal": slots_for_head,
             }

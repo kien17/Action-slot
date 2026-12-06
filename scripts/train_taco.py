@@ -329,26 +329,19 @@ class Engine(object):
             model_unwrapped = _unwrap_model(self.model)
             aux = getattr(model_unwrapped, 'last_aux', None)
             if is_train and self.use_causal and isinstance(aux, dict) and aux:
-                fac = aux.get('fac', None)
                 cf = aux.get('cf', None)
                 direct_tde = aux.get('direct_tde', None)
-                z_ctx = aux.get('z_ctx', None)
-                s_causal = aux.get('s_causal', None)
+                ortho_loss = aux.get('ortho_loss', None)
                 if direct_tde is not None:
                     loss = loss + 0.5 * self._compute_actor_loss(direct_tde, batch['actor'], is_train=True)
-                if fac is not None:
-                    loss = loss + 0.3 * self._compute_actor_loss(fac, batch['actor'], is_train=True)
                 if cf is not None:
-                    loss = loss + 0.2 * self._compute_actor_loss(cf, batch['actor'], is_train=True)
-                if self.causal_inv is not None and z_ctx is not None and s_causal is not None and hasattr(model_unwrapped, 'tde_head'):
-                    # Shuffle context and recompute TDE logits
-                    z_perm = z_ctx[torch.randperm(z_ctx.size(0), device=z_ctx.device)]
-                    with torch.amp.autocast('cuda', dtype=self.amp_dtype, enabled=self.amp_enabled):
-                        tde_shuf = model_unwrapped.tde_head(s_causal, z_perm)['tde']
-                    inv = self.causal_inv(pred_actor, tde_shuf)
-                    inv_w = self.causal_inv_weight * inv
-                    loss = loss + inv_w
-                    self.causal_inv_epoch += float(inv_w.detach().item())
+                    # Auxiliary Town/background bias estimator (detached S_bg)
+                    loss = loss + 0.3 * self._compute_actor_loss(cf, batch['actor'], is_train=True)
+                if ortho_loss is not None:
+                    # Inter-agent slot disentanglement (keeps c/b/p slots orthogonal)
+                    ortho_w = self.causal_inv_weight * ortho_loss.float()
+                    loss = loss + ortho_w
+                    self.causal_inv_epoch += float(ortho_w.detach().item())
 
             # Diffusion MSE loss (model stores it during forward_train)
             diff_loss = getattr(model_unwrapped, 'last_diff_loss', None)
