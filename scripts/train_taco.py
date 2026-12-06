@@ -706,12 +706,15 @@ if __name__ == '__main__':
         train_set, batch_size=args.batch_size, shuffle=True,
         num_workers=args.num_workers, pin_memory=True, drop_last=True,
         persistent_workers=(args.num_workers > 0),
+        prefetch_factor=(4 if args.num_workers > 0 else None),
     )
-    # persistent_workers=False on val so _eval_clip_pos updates propagate cleanly to workers
+    # Use batch_size=min(8, args.batch_size) & drop_last=False on val (5-8x faster than batch_size=1!)
+    val_bs = max(1, min(8, args.batch_size))
     dataloader_val = DataLoader(
-        val_set, batch_size=1, shuffle=False,
-        num_workers=args.num_workers, pin_memory=True, drop_last=True,
+        val_set, batch_size=val_bs, shuffle=False,
+        num_workers=args.num_workers, pin_memory=True, drop_last=False,
         persistent_workers=False,
+        prefetch_factor=(4 if args.num_workers > 0 else None),
     )
 
     # Model
