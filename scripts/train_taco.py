@@ -91,8 +91,11 @@ def build_optimizer(model, args):
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        # Heuristic: pytorchvideo/x3d backbone is stored as .resnet / .model
-        if name.startswith('resnet.') or name.startswith('model.'):
+        # Heuristic: pretrained backbone gets backbone_lr_mult * lr,
+        # while the newly-initialized DinoTemporalBackbone 3D neck gets full lr.
+        if name.startswith('resnet.vit.'):
+            backbone_params.append(param)
+        elif (name.startswith('resnet.') and not name.startswith(('resnet.stem.', 'resnet.temporal_blocks.', 'resnet.diff_proj.'))) or name.startswith('model.'):
             backbone_params.append(param)
         else:
             other_params.append(param)
@@ -171,6 +174,10 @@ class Engine(object):
         # Diffusion loss weight
         self.diff_loss_weight = float(getattr(args, 'diff_loss_weight', 0.5))
 
+        # Phase 4 anti-overfitting: Mixup & Label Smoothing
+        self.mixup_alpha = float(getattr(args, 'mixup_alpha', 0.0))
+        self.label_smooth = float(getattr(args, 'label_smooth', 0.0))
+
         # AMP / grad accumulation
         self.grad_accum = max(1, int(getattr(args, 'grad_accum', 1)))
         self.grad_clip = float(getattr(args, 'grad_clip', 1.0))
@@ -226,10 +233,13 @@ class Engine(object):
                 return model(inputs)
         return model(inputs)
 
-    def _compute_actor_loss(self, pred_actor, actor_gt):
+    def _compute_actor_loss(self, pred_actor, actor_gt, is_train=False):
+        tgt = actor_gt
+        if is_train and self.label_smooth > 0.0 and self.criterion.actor_loss_type == 0:
+            tgt = actor_gt * (1.0 - self.label_smooth) + 0.5 * self.label_smooth
         if self.use_asl and self.asl is not None:
-            return self.asl(pred_actor, actor_gt)
-        return self.criterion.actor_loss(pred_actor, actor_gt)
+            return self.asl(pred_actor, tgt)
+        return self.criterion.actor_loss(pred_actor, tgt)
 
     def step(self, batch, mode='train'):
         is_train = (mode == 'train')
@@ -251,6 +261,22 @@ class Engine(object):
         for i in range(seq_len):
             inputs.append(video_in[i].to(self.device, dtype=torch.float32))
 
+        # Optional Video Mixup during training (fights overfitting on 2,753 videos)
+        use_mixup = is_train and self.mixup_alpha > 0.0 and inputs[0].size(0) > 1
+        mix_lam = 1.0
+        ego_b = None
+        if use_mixup:
+            mix_lam = float(np.random.beta(self.mixup_alpha, self.mixup_alpha))
+            perm = torch.randperm(inputs[0].size(0), device=self.device)
+            inputs = [mix_lam * fr + (1.0 - mix_lam) * fr[perm] for fr in inputs]
+            batch['actor'] = mix_lam * batch['actor'] + (1.0 - mix_lam) * batch['actor'][perm]
+            ego_b = batch['ego'][perm]
+            if 'bg_seg' in batch and isinstance(batch['bg_seg'], list) and len(batch['bg_seg']) > 0:
+                batch['bg_seg'] = [
+                    (mix_lam * bg.to(self.device) + (1.0 - mix_lam) * bg.to(self.device)[perm])
+                    for bg in batch['bg_seg']
+                ]
+
         attn = None
         with torch.amp.autocast('cuda', dtype=self.amp_dtype, enabled=self.amp_enabled):
             if self.args.box:
@@ -259,11 +285,17 @@ class Engine(object):
                 pred_ego, pred_actor, attn = self._forward_model(self.model, inputs, batch)
 
             # Base losses (ego + attn) from criterion; actor handled separately to allow ASL/TDE.
-            ego_loss = self.criterion.ego_loss(pred_ego.float(), batch['ego'])
+            if use_mixup and ego_b is not None and pred_ego is not None:
+                ego_loss = (
+                    mix_lam * self.criterion.ego_loss(pred_ego.float(), batch['ego'])
+                    + (1.0 - mix_lam) * self.criterion.ego_loss(pred_ego.float(), ego_b)
+                )
+            else:
+                ego_loss = self.criterion.ego_loss(pred_ego.float(), batch['ego'])
             if ego_loss is None:
                 ego_loss = torch.zeros((), device=self.device)
 
-            actor_loss_main = self._compute_actor_loss(pred_actor, batch['actor'])
+            actor_loss_main = self._compute_actor_loss(pred_actor, batch['actor'], is_train=is_train)
 
         # nn.BCELoss inside attn_loss is unsafe under CUDA autocast -> compute in FP32 outside autocast.
         with torch.amp.autocast('cuda', enabled=False):
@@ -303,11 +335,11 @@ class Engine(object):
                 z_ctx = aux.get('z_ctx', None)
                 s_causal = aux.get('s_causal', None)
                 if direct_tde is not None:
-                    loss = loss + 0.5 * self._compute_actor_loss(direct_tde, batch['actor'])
+                    loss = loss + 0.5 * self._compute_actor_loss(direct_tde, batch['actor'], is_train=True)
                 if fac is not None:
-                    loss = loss + 0.3 * self._compute_actor_loss(fac, batch['actor'])
+                    loss = loss + 0.3 * self._compute_actor_loss(fac, batch['actor'], is_train=True)
                 if cf is not None:
-                    loss = loss + 0.2 * self._compute_actor_loss(cf, batch['actor'])
+                    loss = loss + 0.2 * self._compute_actor_loss(cf, batch['actor'], is_train=True)
                 if self.causal_inv is not None and z_ctx is not None and s_causal is not None and hasattr(model_unwrapped, 'tde_head'):
                     # Shuffle context and recompute TDE logits
                     z_perm = z_ctx[torch.randperm(z_ctx.size(0), device=z_ctx.device)]
@@ -417,8 +449,13 @@ class Engine(object):
         map_pred_actor_list = np.concatenate(self.map_pred_actor_list, axis=0)
         label_actor_list = np.concatenate(self.label_actor_list, axis=0)
 
+        # Skip train mAP computation when soft Mixup labels are active (sklearn requires binary labels)
+        if self.mixup_alpha > 0.0:
+            label_bin = (label_actor_list >= 0.5).astype(np.float32)
+        else:
+            label_bin = label_actor_list
         try:
-            mAP = average_precision_score(label_actor_list, map_pred_actor_list.astype(np.float32))
+            mAP = average_precision_score(label_bin, map_pred_actor_list.astype(np.float32))
         except Exception:
             mAP = float('nan')
 
@@ -478,7 +515,28 @@ class Engine(object):
         eval_model = self.ema.module if (self.ema is not None) else self.model
         if self.ema is not None:
             print('[Eval] using EMA weights')
-        self._evaluate_model(eval_model, dataloader)
+
+        n_clips = max(1, int(getattr(self.args, 'multi_clip_eval', 1)))
+        if n_clips == 1:
+            if hasattr(dataloader.dataset, '_eval_clip_pos'):
+                dataloader.dataset._eval_clip_pos = None
+            self._evaluate_model(eval_model, dataloader)
+            map_pred_actor_list = np.concatenate(self.map_pred_actor_list, axis=0)
+            label_actor_list = np.concatenate(self.label_actor_list, axis=0)
+        else:
+            clip_positions = np.linspace(0.2, 0.8, n_clips).tolist()
+            print(f'[Eval] Multi-clip averaging across {n_clips} clips: {[round(c, 2) for c in clip_positions]}')
+            preds_accum = None
+            label_actor_list = None
+            for pos in clip_positions:
+                dataloader.dataset._eval_clip_pos = pos
+                self._evaluate_model(eval_model, dataloader)
+                cur_pred = np.concatenate(self.map_pred_actor_list, axis=0)
+                preds_accum = cur_pred if preds_accum is None else (preds_accum + cur_pred)
+                if label_actor_list is None:
+                    label_actor_list = np.concatenate(self.label_actor_list, axis=0)
+            dataloader.dataset._eval_clip_pos = None
+            map_pred_actor_list = preds_accum / float(n_clips)
 
         save_cp = False
         if args.action_attn_weight > 0. or args.bg_attn_weight > 0.:
@@ -500,8 +558,6 @@ class Engine(object):
             for i, val in enumerate(iou):
                 print('BG IoU {0}: {1:.2f}'.format(i, val * 100))
 
-        map_pred_actor_list = np.concatenate(self.map_pred_actor_list, axis=0)
-        label_actor_list = np.concatenate(self.label_actor_list, axis=0)
         map_pred_actor_list = map_pred_actor_list.reshape((map_pred_actor_list.shape[0], num_actor_class))
         label_actor_list = label_actor_list.reshape((label_actor_list.shape[0], num_actor_class))
 
@@ -658,10 +714,11 @@ if __name__ == '__main__':
         num_workers=args.num_workers, pin_memory=True, drop_last=True,
         persistent_workers=(args.num_workers > 0),
     )
+    # persistent_workers=False on val so _eval_clip_pos updates propagate cleanly to workers
     dataloader_val = DataLoader(
         val_set, batch_size=1, shuffle=False,
         num_workers=args.num_workers, pin_memory=True, drop_last=True,
-        persistent_workers=(args.num_workers > 0),
+        persistent_workers=False,
     )
 
     # Model

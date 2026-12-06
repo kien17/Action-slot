@@ -1,4 +1,4 @@
-﻿import argparse
+import argparse
 import os
 import re
 
@@ -91,6 +91,11 @@ def get_parser():
     parser.add_argument('--ddim_steps', type=int, default=6, help='DDIM sampling steps at eval')
     parser.add_argument('--diff_ensemble', type=int, default=1, help='Number of diffusion trajectories to ensemble at eval')
     parser.add_argument('--diff_loss_weight', type=float, default=0.5, help='Weight for diffusion MSE loss')
+
+    # Phase 4 backbone & anti-overfitting
+    parser.add_argument('--dino_unfreeze_blocks', type=int, default=0, help='Number of last DINOv3/v2 blocks to unfreeze (0=frozen)')
+    parser.add_argument('--mixup_alpha', type=float, default=0.0, help='Video Mixup Beta(alpha, alpha) parameter (0 disables)')
+    parser.add_argument('--label_smooth', type=float, default=0.0, help='Multi-label smoothing epsilon (0 disables)')
 
     # eval
     parser.add_argument('--model_index', type=int, default=-1)

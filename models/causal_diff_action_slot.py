@@ -20,6 +20,10 @@ import torch.nn.functional as F
 from classifier import Allocated_Head, Head
 from causal_module import BackdoorDeconfounder, ContextFusion, CounterfactualTDEHead
 from slot_diffusion import SlotDiffusionRefiner
+try:
+    from dino_backbone import DinoTemporalBackbone
+except Exception:
+    DinoTemporalBackbone = None
 
 
 class SlotAttention(nn.Module):
@@ -192,16 +196,10 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         self.diff_steps = int(getattr(args, "diff_steps", 1000))
         self.ddim_steps = int(getattr(args, "ddim_steps", 6))
 
-        # Backbone: X3D-M (same as original action_slot)
+        # Backbone selection: x3d (X3D-M), x3d_l (X3D-L), dinov3_b/s, dinov2_b/s
         backbone = getattr(args, "backbone", "x3d")
-        if backbone != "x3d":
-            # Keep compatibility with the project contract; TACO config uses x3d.
-            # Fallback to x3d if an unsupported backbone is passed.
-            backbone = "x3d"
         self.backbone_name = backbone
-        self.resnet = torch.hub.load("facebookresearch/pytorchvideo:main", "x3d_m", pretrained=True)
-        self.resnet = self.resnet.blocks[:-1]
-        self.in_c = 192
+        self.is_dino_backbone = backbone.startswith("dinov")
 
         # TACO resolution defaults (matches original action_slot for x3d+taco)
         if (getattr(args, "dataset", "taco") == "oats" or getattr(args, "pretrain", "") == "oats") and getattr(args, "pretrain", "") != "taco":
@@ -210,6 +208,28 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         else:
             self.resolution = (8, 24)
             self.resolution3d = (16, 8, 24)
+
+        if self.is_dino_backbone:
+            if DinoTemporalBackbone is None:
+                raise ImportError("dino_backbone.py could not be imported")
+            unfreeze = int(getattr(args, "dino_unfreeze_blocks", 0))
+            self.resnet = DinoTemporalBackbone(
+                backbone_name=backbone,
+                out_c=self.hidden_dim,
+                target_hw=self.resolution,
+                unfreeze_blocks=unfreeze,
+                neck_dropout=0.15,
+            )
+            self.in_c = self.hidden_dim
+        elif backbone == "x3d_l":
+            self.resnet = torch.hub.load("facebookresearch/pytorchvideo:main", "x3d_l", pretrained=True)
+            self.resnet = self.resnet.blocks[:-1]
+            self.in_c = 192
+        else:
+            self.backbone_name = "x3d"
+            self.resnet = torch.hub.load("facebookresearch/pytorchvideo:main", "x3d_m", pretrained=True)
+            self.resnet = self.resnet.blocks[:-1]
+            self.in_c = 192
 
         # Ego branch (kept even if ego head unused) to match original feature flow
         if self.num_ego_class != 0:
@@ -286,7 +306,7 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
                 timesteps=self.diff_steps,
                 ddim_steps=self.ddim_steps,
                 ensemble=self.diff_ensemble,
-                dropout=0.1,
+                dropout=0.2,
             )
         else:
             self.diffuser = None
@@ -314,6 +334,8 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         if isinstance(x, list):
             x = torch.stack(x, dim=0)  # [T,B,3,H,W]
             x = x.permute(1, 2, 0, 3, 4).contiguous()  # [B,3,T,H,W]
+        if self.is_dino_backbone:
+            return self.resnet(x)
         for blk in self.resnet:
             x = blk(x)
         return x

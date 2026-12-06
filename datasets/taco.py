@@ -308,10 +308,15 @@ class TACO(Dataset):
         if ('slot' in self.args.model_name and not self.args.allocated_slot) or self.args.box:
             data['slot_eval_gt'] = self.slot_eval_gt[index]
 
-        if self.split =='train':
-            sample_idx = random.randint(0, len(self.videos_list[index])-1)
+        if self.split == 'train':
+            sample_idx = random.randint(0, len(self.videos_list[index]) - 1)
         else:
-            sample_idx = len(self.videos_list[index])//2
+            clip_pos = getattr(self, '_eval_clip_pos', None)
+            n_clips = len(self.videos_list[index])
+            if clip_pos is None:
+                sample_idx = n_clips // 2
+            else:
+                sample_idx = min(n_clips - 1, max(0, int(round(clip_pos * (n_clips - 1)))))
 
         seq_videos = self.videos_list[index][sample_idx]
         if self.args.bg_mask:
@@ -346,15 +351,68 @@ class TACO(Dataset):
         if self.args.plot:
             data['raw'] = to_np_no_norm(data['raw'])
 
-        # Apply one shared set of ColorJitter parameters to the whole clip so
-        # that the 16 frames stay photometrically consistent (important for
-        # optical-flow-like reasoning and spatial left/right labels).
+        # Apply one shared set of ColorJitter + mild Spatial Crop parameters to
+        # the whole clip (and aligned bg_seg) so 16 frames stay consistent.
         if self.split == 'train' and getattr(self.args, 'video_aug', False):
+            data['videos'], data['bg_seg'] = apply_consistent_spatial_crop(
+                data['videos'], data['bg_seg'], scale_range=(0.88, 1.0)
+            )
             data['videos'] = apply_consistent_color_jitter(data['videos'])
 
         data['videos'] = to_np(data['videos'], self.args.model_name, self.args.backbone)
+        if self.split == 'train' and getattr(self.args, 'video_aug', False):
+            data['videos'] = apply_consistent_random_erasing(data['videos'], prob=0.25)
         data['bg_seg'] = to_np_no_norm(data['bg_seg'])
         return data
+
+
+def apply_consistent_spatial_crop(images, bg_segs, scale_range=(0.88, 1.0)):
+    """Apply the same mild random crop+resize to all 16 RGB frames and bg_seg masks."""
+    if not images:
+        return images, bg_segs
+    w, h = images[0].size
+    scale_f = random.uniform(scale_range[0], scale_range[1])
+    if scale_f >= 0.995:
+        return images, bg_segs
+    ch = max(1, int(round(h * scale_f)))
+    cw = max(1, int(round(w * scale_f)))
+    top = random.randint(0, max(0, h - ch))
+    left = random.randint(0, max(0, w - cw))
+
+    cropped_imgs = [
+        TF.resized_crop(img, top, left, ch, cw, size=[h, w], interpolation=TF.InterpolationMode.BILINEAR)
+        for img in images
+    ]
+    cropped_bgs = []
+    for seg in bg_segs:
+        sw, sh = seg.size
+        s_top = int(round(top * sh / h))
+        s_left = int(round(left * sw / w))
+        s_ch = max(1, int(round(ch * sh / h)))
+        s_cw = max(1, int(round(cw * sw / w)))
+        cropped_bgs.append(
+            TF.resized_crop(seg, s_top, s_left, s_ch, s_cw, size=[sh, sw], interpolation=TF.InterpolationMode.NEAREST)
+        )
+    return cropped_imgs, cropped_bgs
+
+
+def apply_consistent_random_erasing(video_tensors, prob=0.25, area_range=(0.02, 0.08)):
+    """Zero out one small random rectangle consistently across all 16 frame tensors."""
+    if not video_tensors or random.random() > prob:
+        return video_tensors
+    _, h, w = video_tensors[0].shape
+    area = h * w * random.uniform(area_range[0], area_range[1])
+    aspect = random.uniform(0.5, 2.0)
+    eh = max(1, min(h - 1, int(round((area * aspect) ** 0.5))))
+    ew = max(1, min(w - 1, int(round((area / aspect) ** 0.5))))
+    y0 = random.randint(0, max(0, h - eh))
+    x0 = random.randint(0, max(0, w - ew))
+    out = []
+    for t in video_tensors:
+        t2 = t.clone()
+        t2[:, y0:y0 + eh, x0:x0 + ew] = 0.0
+        out.append(t2)
+    return out
 
 
 def apply_consistent_color_jitter(images, brightness=0.4, contrast=0.4,

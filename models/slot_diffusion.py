@@ -380,9 +380,9 @@ class SlotDiffusionRefiner(nn.Module):
         self.max_noise_t = min(500, self.timesteps)
         self.cond_drop_prob = 0.2
 
-        # Pool video features before cross-attention: [B,T,H,W,D] -> [B,t',h',w',D]
-        # For (16,8,24) this yields (8,4,12)=384 tokens.
-        self.video_pool = nn.AvgPool3d(kernel_size=(2, 2, 2), stride=(2, 2, 2))
+        # Pool ONLY time (16->8) and preserve full 8x24 spatial resolution so tiny
+        # single pedestrians (p) and single motorbikes (b) are NOT blurred before Cross-Attn.
+        self.video_pool = nn.AvgPool3d(kernel_size=(2, 1, 1), stride=(2, 1, 1))
 
     @property
     def device(self) -> torch.device:

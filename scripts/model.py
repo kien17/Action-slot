@@ -157,20 +157,21 @@ def generate_model(args, num_ego_class, num_actor_class):
         model = causal_diff_action_slot.CAUSAL_DIFF_ACTION_SLOT(
             args, num_ego_class, num_actor_class, args.num_slots, box=args.box
         )
-        for t in model.parameters():
-            t.requires_grad = True
-        # Freeze backbone except last two blocks (same as action_slot/x3d).
-        if hasattr(model, 'resnet'):
-            for t in model.resnet.parameters():
-                t.requires_grad = False
-            # resnet is a Sequential/list-like of blocks
-            try:
-                for t in model.resnet[-1].parameters():
-                    t.requires_grad = True
-                for t in model.resnet[-2].parameters():
-                    t.requires_grad = True
-            except Exception:
-                pass
+        # DinoTemporalBackbone manages its own ViT freeze state + trainable temporal neck.
+        if not getattr(model, 'is_dino_backbone', False):
+            for t in model.parameters():
+                t.requires_grad = True
+            # Freeze X3D backbone except last two blocks (same as action_slot/x3d).
+            if hasattr(model, 'resnet'):
+                for t in model.resnet.parameters():
+                    t.requires_grad = False
+                try:
+                    for t in model.resnet[-1].parameters():
+                        t.requires_grad = True
+                    for t in model.resnet[-2].parameters():
+                        t.requires_grad = True
+                except Exception:
+                    pass
 
     elif model_name == 'action_slot_query':
         model = action_slot_query.ACTION_SLOT_QUERY(args, num_ego_class, num_actor_class, args.num_slots, box=args.box)
