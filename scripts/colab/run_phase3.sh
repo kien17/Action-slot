@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}/.."
 
 DATA_ROOT="${DATA_ROOT:-/content/taco_dataset}"
-BATCH_SIZE="${BATCH_SIZE:-8}"
+BATCH_SIZE="${BATCH_SIZE:-12}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
 EPOCHS="${EPOCHS:-60}"
 VAL_EVERY="${VAL_EVERY:-5}"
@@ -16,13 +16,13 @@ LABEL_SMOOTH="${LABEL_SMOOTH:-0.03}"
 PAIR_LOSS_W="${PAIR_LOSS_W:-0.25}"
 MULTI_CLIP="${MULTI_CLIP:-1}"
 TS="$(date +%d%m%Y_%H%M)"
-EXP_NAME="${EXP_NAME:-phase3v3_fpn_tl_causal_diff_L${DIFF_LAYERS}_64c_${TS}}"
+EXP_NAME="${EXP_NAME:-phase3v3_downfpn_tl_causal_diff_L${DIFF_LAYERS}_64c_${TS}}"
 RESUME_ARG=""
 if [ -n "${RESUME_PATH:-}" ]; then
   RESUME_ARG="--resume ${RESUME_PATH}"
 fi
 
-echo "=== [Phase 3 v3] X3D-M + FPN(16x48) + TokenLearner + Causal-v3 + Masked-Slot Diffusion ==="
+echo "=== [Phase 3 v3.2] X3D-M + Down-FPN(16x48->8x24) + TokenLearner + Causal-v3 + Masked-Slot Diffusion ==="
 python train_taco.py \
   --dataset taco \
   --root "${DATA_ROOT}" \

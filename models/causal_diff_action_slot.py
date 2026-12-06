@@ -208,15 +208,12 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         self.backbone_name = backbone
         self.is_dino_backbone = backbone.startswith("dinov")
 
-        # TACO resolution defaults (matches original action_slot for x3d+taco;
-        # FPN fuses Stage 4 16x48 + Stage 5 8x24 for 4x sharper small-object pixels)
+        # TACO resolution defaults: keep (8, 24) for SlotAttention (3,072 tokens, no bg dilution).
+        # When use_fpn=True, Stage 4 (16x48) is down-fused into (8, 24) via stride-2 Conv3d.
         if (getattr(args, "dataset", "taco") == "oats" or getattr(args, "pretrain", "") == "oats") and getattr(args, "pretrain", "") != "taco":
             self.resolution = (7, 7)
             self.resolution3d = (16, 7, 7)
             self.use_fpn = False
-        elif self.use_fpn and not self.is_dino_backbone:
-            self.resolution = (16, 48)
-            self.resolution3d = (16, 16, 48)
         else:
             self.resolution = (8, 24)
             self.resolution3d = (16, 8, 24)
@@ -261,23 +258,23 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
             nn.ReLU(),
         )
         if self.use_fpn and not self.is_dino_backbone:
-            # X3D-M / X3D-L Stage 4 outputs 96 channels at [T=16, H=16, W=48].
-            # Zero-initialized residual gate ensures Epoch 0 starts with 100%
-            # pretrained Stage 5 semantics upsampled to 16x48, then smoothly
-            # injects fine-grained Stage 4 detail for small bikes (b) & peds (p).
+            # Down-FPN: fold high-res X3D Stage 4 [B, 96, 16, 16, 48] into [B, 256, 16, 8, 24]
+            # via stride-(1,2,2) Conv3d + zero-init residual gate. Preserves fine small-object
+            # cues (bikes b, peds p) without diluting SlotAttention with 4x background tokens.
             self.fpn_lat4 = nn.Sequential(
                 nn.ReLU(),
                 nn.BatchNorm3d(96),
-                nn.Conv3d(96, self.hidden_dim, (1, 1, 1), stride=1, bias=False),
-                nn.BatchNorm3d(self.hidden_dim),
-                nn.ReLU(),
                 nn.Conv3d(
-                    self.hidden_dim,
+                    96,
                     self.hidden_dim,
                     kernel_size=(1, 3, 3),
+                    stride=(1, 2, 2),
                     padding=(0, 1, 1),
                     bias=False,
                 ),
+                nn.BatchNorm3d(self.hidden_dim),
+                nn.ReLU(),
+                nn.Conv3d(self.hidden_dim, self.hidden_dim, (1, 1, 1), stride=1, bias=False),
                 nn.BatchNorm3d(self.hidden_dim),
             )
             self.fpn_gate = nn.Parameter(torch.zeros(1, self.hidden_dim, 1, 1, 1))
@@ -417,13 +414,10 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
 
         new_seq_len = feat.shape[2]
 
-        # Actor spatial-temporal features (+ Multi-Scale FPN 16x48 when enabled)
+        # Actor spatial-temporal features (+ Down-FPN Stage4 16x48 -> 8x24 when enabled)
         x_actor = self.conv3d(feat)  # [B, D, T, 8, 24]
         if self.use_fpn and feat4 is not None and self.fpn_lat4 is not None:
-            x_actor_up = F.interpolate(
-                x_actor, size=feat4.shape[2:], mode="trilinear", align_corners=False
-            )
-            x_actor = F.relu(x_actor_up + self.fpn_gate * self.fpn_lat4(feat4))  # [B, D, T, 16, 48]
+            x_actor = F.relu(x_actor + self.fpn_gate * self.fpn_lat4(feat4))  # [B, D, T, 8, 24]
         f_3d = x_actor.permute(0, 2, 3, 4, 1).contiguous()  # [B,T,H,W,D]
         x_flat = torch.reshape(f_3d, (batch_size, new_seq_len, self.resolution[0], self.resolution[1], -1))
 
