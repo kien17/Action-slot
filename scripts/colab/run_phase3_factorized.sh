@@ -5,24 +5,24 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}/.."
 
 DATA_ROOT="${DATA_ROOT:-/content/taco_dataset}"
-BATCH_SIZE="${BATCH_SIZE:-12}"
+BATCH_SIZE="${BATCH_SIZE:-10}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
 EPOCHS="${EPOCHS:-60}"
 VAL_EVERY="${VAL_EVERY:-5}"
 NUM_WORKERS="${NUM_WORKERS:-10}"
 DIFF_LAYERS="${DIFF_LAYERS:-2}"
-MIXUP_ALPHA="${MIXUP_ALPHA:-0.30}"
+MIXUP_ALPHA="${MIXUP_ALPHA:-0.25}"
 LABEL_SMOOTH="${LABEL_SMOOTH:-0.05}"
 PAIR_LOSS_W="${PAIR_LOSS_W:-0.20}"
 MULTI_CLIP="${MULTI_CLIP:-1}"
 TS="$(date +%d%m%Y_%H%M)"
-EXP_NAME="${EXP_NAME:-phase3_factorized6x20_L${DIFF_LAYERS}_64c_${TS}}"
+EXP_NAME="${EXP_NAME:-phase3_factorized6x20_v2_L${DIFF_LAYERS}_64c_${TS}}"
 RESUME_ARG=""
 if [ -n "${RESUME_PATH:-}" ]; then
   RESUME_ARG="--resume ${RESUME_PATH}"
 fi
 
-echo "=== [Phase 3 Factorized] X3D-M + Down-FPN + Factorized(6 Obj x 20 Act) + Causal-v3 + Masked-Slot Diffusion ==="
+echo "=== [Phase 3 Factorized v2] X3D-M + Down-FPN + Factorized(6 Obj x 20 Act) + Causal-v3 + Masked-Slot Diffusion ==="
 python train_taco.py \
   --dataset taco \
   --root "${DATA_ROOT}" \
@@ -34,7 +34,7 @@ python train_taco.py \
   --allocated_slot \
   --bg_slot \
   --bg_mask \
-  --action_attn_weight 1.0 \
+  --action_attn_weight 0.0 \
   --bg_attn_weight 0.5 \
   --slot_iters 3 \
   --learnable_slots \
@@ -47,7 +47,7 @@ python train_taco.py \
   --use_causal \
   --num_confounders 32 \
   --tde_alpha 0.2 \
-  --causal_inv_weight 0.5 \
+  --causal_inv_weight 0.15 \
   --use_diffusion \
   --diff_layers "${DIFF_LAYERS}" \
   --diff_steps 1000 \

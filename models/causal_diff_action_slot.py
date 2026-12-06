@@ -562,10 +562,12 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         # Slot attention (flat 64+1 OR factorized 6+1 Object x 20+1 Action -> 64)
         obj_logits = None
         act_logits = None
+        s_obj_raw = None
+        s_act20_raw = None
         if self.factorized_slots and self.factor_composer is not None:
-            s_obj, bg_obj, attn_obj = self.obj_slot_attention(x_flat)   # [B,6,D], [B,1,D], [B,7,L]
-            s_act20, bg_act, attn_act = self.act_slot_attention(x_flat) # [B,20,D], [B,1,D], [B,21,L]
-            slots_act, obj_logits, act_logits = self.factor_composer(s_obj, s_act20)
+            s_obj_raw, bg_obj, attn_obj = self.obj_slot_attention(x_flat)   # [B,6,D], [B,1,D], [B,7,L]
+            s_act20_raw, bg_act, attn_act = self.act_slot_attention(x_flat) # [B,20,D], [B,1,D], [B,21,L]
+            slots_act, obj_logits, act_logits = self.factor_composer(s_obj_raw, s_act20_raw)
             bg_slot = 0.5 * (bg_obj + bg_act)
             attn = self.factor_composer.compose_attn(attn_obj, attn_act)  # [B, 65, L]
         else:
@@ -619,6 +621,15 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
                 direct_tde = self.tde_head(slots_pre_diff, z_ctx)["tde"]
                 if self.factorized_slots and self.factor_composer is not None and obj_logits is not None:
                     direct_tde = direct_tde + self.factor_composer.shared_logits(slots_pre_diff, obj_logits, act_logits)
+            if self.training:
+                if self.factorized_slots and s_obj_raw is not None and s_act20_raw is not None:
+                    # Apply orthogonality ONLY within the 6 Object slots & within the 20 Action slots
+                    # (never on the 64 composed slots which intentionally share object/action vectors!).
+                    ortho_val = 0.5 * (slot_orthogonality_loss(s_obj_raw) + slot_orthogonality_loss(s_act20_raw))
+                else:
+                    ortho_val = slot_orthogonality_loss(slots_for_head)
+            else:
+                ortho_val = None
             self.last_aux = {
                 "fac": tde_out["fac"],
                 "cf": tde_out["cf"],
@@ -626,7 +637,7 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
                 "direct_tde": direct_tde,
                 "obj_logits": obj_logits,
                 "act_logits": act_logits,
-                "ortho_loss": slot_orthogonality_loss(slots_for_head) if self.training else None,
+                "ortho_loss": ortho_val,
                 "z_ctx": z_ctx,
                 "s_causal": slots_for_head,
             }
