@@ -177,6 +177,111 @@ class SoftPositionEmbed3D(nn.Module):
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         grid = self.embedding(self.grid.to(inputs.device, inputs.dtype))
         return inputs + grid
+class CrossModalFactorizedComposer(nn.Module):
+    """Factorized Object (6) x Action (20) Cross-Modal Fusion -> 64 Composed Slots.
+
+    TACO 64-class exact Cartesian factorization:
+      - 4 vehicle object types (0:c, 1:c+, 2:b, 3:b+) x 12 vehicle trajectories (0..11) = 48 classes
+      - 2 pedestrian object types (4:p, 5:p+) x 8 pedestrian trajectories (12..19) = 16 classes
+      Total = 64 classes.
+
+    Provides:
+      1. Bidirectional Cross-Modal Attention (Object <-> Action)
+      2. Auxiliary marginal logits (obj_logits [B,6], act_logits [B,20]) for dense supervision
+      3. Shared compositional composer [o_k, a_k, o_k * a_k] -> [B, 64, D]
+      4. Shared factorized classifier head for zero-shot / rare-class transfer (e.g., b+:z1-z3)
+    """
+
+    def __init__(self, dim: int = 256, num_heads: int = 4, dropout: float = 0.1):
+        super().__init__()
+        self.dim = dim
+
+        obj_idx = (
+            [0] * 12 + [1] * 12 + [2] * 12 + [3] * 12 + [4] * 8 + [5] * 8
+        )
+        act_idx = (
+            list(range(0, 12)) * 4 + list(range(12, 20)) * 2
+        )
+        self.register_buffer("obj_idx", torch.tensor(obj_idx, dtype=torch.long), persistent=False)
+        self.register_buffer("act_idx", torch.tensor(act_idx, dtype=torch.long), persistent=False)
+
+        # Bidirectional Cross-Modal Attention: Object identity <-> Action trajectory
+        self.norm_obj1 = nn.LayerNorm(dim)
+        self.norm_act1 = nn.LayerNorm(dim)
+        self.act_to_obj = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        self.obj_to_act = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        self.norm_obj2 = nn.LayerNorm(dim)
+        self.norm_act2 = nn.LayerNorm(dim)
+
+        # Auxiliary marginal heads (6 object types, 20 trajectories)
+        self.obj_head = nn.Sequential(nn.ReLU(inplace=False), nn.Linear(dim, 1))
+        self.act_head = nn.Sequential(nn.ReLU(inplace=False), nn.Linear(dim, 1))
+
+        # Shared compositional fusion MLP: [o_k, a_k, o_k * a_k] -> [B, 64, D]
+        self.compose_mlp = nn.Sequential(
+            nn.Linear(dim * 3, dim),
+            nn.LayerNorm(dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim, dim),
+            nn.LayerNorm(dim),
+        )
+
+        # Shared factorized classifier (weight-shared across all 64 pairs for compositional transfer)
+        self.shared_cls = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim, 1),
+        )
+
+    def compose_attn(self, attn_obj: torch.Tensor, attn_act: torch.Tensor) -> torch.Tensor:
+        """Combine [B, 7, L] and [B, 21, L] into [B, 65, L] for ActionSlotLoss compatibility."""
+        obj_idx = self.obj_idx.to(attn_obj.device)
+        act_idx = self.act_idx.to(attn_act.device)
+        a_obj_64 = attn_obj[:, obj_idx, :]   # [B, 64, L]
+        a_act_64 = attn_act[:, act_idx, :]   # [B, 64, L]
+        # Geometric mean stays cleanly in [0, 1] and localizes object ∩ trajectory
+        a_64 = torch.sqrt((a_obj_64 * a_act_64).clamp(min=1e-12))
+        a_bg = 0.5 * (attn_obj[:, -1:, :] + attn_act[:, -1:, :])
+        return torch.cat([a_64, a_bg], dim=1)  # [B, 65, L]
+
+    def forward(self, s_obj: torch.Tensor, s_act: torch.Tensor):
+        """s_obj: [B, 6, D], s_act: [B, 20, D] -> s_composed [B, 64, D], obj_logits [B, 6], act_logits [B, 20]."""
+        o_n = self.norm_obj1(s_obj)
+        a_n = self.norm_act1(s_act)
+
+        a_ctx, _ = self.act_to_obj(a_n, o_n, o_n, need_weights=False)
+        o_ctx, _ = self.obj_to_act(o_n, a_n, a_n, need_weights=False)
+
+        s_act_enh = self.norm_act2(s_act + a_ctx)
+        s_obj_enh = self.norm_obj2(s_obj + o_ctx)
+
+        obj_logits = self.obj_head(s_obj_enh).squeeze(-1)  # [B, 6]
+        act_logits = self.act_head(s_act_enh).squeeze(-1)  # [B, 20]
+
+        obj_idx = self.obj_idx.to(s_obj.device)
+        act_idx = self.act_idx.to(s_act.device)
+        o_64 = s_obj_enh[:, obj_idx, :]  # [B, 64, D]
+        a_64 = s_act_enh[:, act_idx, :]  # [B, 64, D]
+
+        s_composed = self.compose_mlp(torch.cat([o_64, a_64, o_64 * a_64], dim=-1))
+        return s_composed, obj_logits, act_logits
+
+    def shared_logits(
+        self,
+        s_64: torch.Tensor,
+        obj_logits: torch.Tensor,
+        act_logits: torch.Tensor,
+    ) -> torch.Tensor:
+        """Shared factorized scorer + soft marginal prior [B, 64]."""
+        obj_idx = self.obj_idx.to(s_64.device)
+        act_idx = self.act_idx.to(s_64.device)
+        base = self.shared_cls(s_64).squeeze(-1)  # [B, 64]
+        prior = 0.25 * (obj_logits[:, obj_idx] + act_logits[:, act_idx])
+        return base + prior
+
+
 class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
     """Phase 3 model: causal deconfounding + latent slot diffusion refiner.
 
@@ -196,6 +301,7 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         self.use_causal = bool(getattr(args, "use_causal", False))
         self.use_diffusion = bool(getattr(args, "use_diffusion", False))
         self.use_fpn = bool(getattr(args, "use_fpn", False))
+        self.factorized_slots = bool(getattr(args, "factorized_slots", False)) and (num_actor_class == 64)
         self.slot_iters = int(getattr(args, "slot_iters", 1))
         self.learnable_slots = bool(getattr(args, "learnable_slots", False))
         self.diff_ensemble = int(getattr(args, "diff_ensemble", 1))
@@ -282,22 +388,54 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
             self.fpn_lat4 = None
             self.fpn_gate = None
 
-        # Slot attention
+        # Slot attention (flat 64+1 OR factorized 6+1 Object x 20+1 Action)
         n_slots = (num_slots + 1) if getattr(args, "bg_slot", False) else num_slots
-        # Need bg slot output whenever causal is on OR bg_slot is requested.
         need_bg = bool(getattr(args, "bg_slot", False) or self.use_causal)
-        self.slot_attention = SlotAttention(
-            num_slots=n_slots,
-            dim=self.slot_dim,
-            eps=1e-8,
-            input_dim=self.hidden_dim,
-            resolution=self.resolution3d,
-            num_actor_class=num_actor_class,
-            allocated_slot=bool(getattr(args, "allocated_slot", True)),
-            slot_iters=self.slot_iters,
-            learnable_slots=self.learnable_slots,
-            return_bg_slot=need_bg,
-        )
+        if self.factorized_slots:
+            self.slot_attention = None
+            self.obj_slot_attention = SlotAttention(
+                num_slots=7,  # 6 object types (c, c+, b, b+, p, p+) + 1 bg
+                dim=self.slot_dim,
+                eps=1e-8,
+                input_dim=self.hidden_dim,
+                resolution=self.resolution3d,
+                num_actor_class=6,
+                allocated_slot=True,
+                slot_iters=self.slot_iters,
+                learnable_slots=self.learnable_slots,
+                return_bg_slot=True,
+            )
+            self.act_slot_attention = SlotAttention(
+                num_slots=21,  # 20 trajectories (12 veh + 8 ped) + 1 bg
+                dim=self.slot_dim,
+                eps=1e-8,
+                input_dim=self.hidden_dim,
+                resolution=self.resolution3d,
+                num_actor_class=20,
+                allocated_slot=True,
+                slot_iters=self.slot_iters,
+                learnable_slots=self.learnable_slots,
+                return_bg_slot=True,
+            )
+            self.factor_composer = CrossModalFactorizedComposer(
+                dim=self.slot_dim, num_heads=4, dropout=0.15
+            )
+        else:
+            self.obj_slot_attention = None
+            self.act_slot_attention = None
+            self.factor_composer = None
+            self.slot_attention = SlotAttention(
+                num_slots=n_slots,
+                dim=self.slot_dim,
+                eps=1e-8,
+                input_dim=self.hidden_dim,
+                resolution=self.resolution3d,
+                num_actor_class=num_actor_class,
+                allocated_slot=bool(getattr(args, "allocated_slot", True)),
+                slot_iters=self.slot_iters,
+                learnable_slots=self.learnable_slots,
+                return_bg_slot=need_bg,
+            )
 
         # Heads
         allocated = bool(getattr(args, "allocated_slot", True))
@@ -421,13 +559,22 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         f_3d = x_actor.permute(0, 2, 3, 4, 1).contiguous()  # [B,T,H,W,D]
         x_flat = torch.reshape(f_3d, (batch_size, new_seq_len, self.resolution[0], self.resolution[1], -1))
 
-        # Slot attention
-        slot_out = self.slot_attention(x_flat)
-        if isinstance(slot_out, tuple) and len(slot_out) == 3:
-            slots_act, bg_slot, attn = slot_out
+        # Slot attention (flat 64+1 OR factorized 6+1 Object x 20+1 Action -> 64)
+        obj_logits = None
+        act_logits = None
+        if self.factorized_slots and self.factor_composer is not None:
+            s_obj, bg_obj, attn_obj = self.obj_slot_attention(x_flat)   # [B,6,D], [B,1,D], [B,7,L]
+            s_act20, bg_act, attn_act = self.act_slot_attention(x_flat) # [B,20,D], [B,1,D], [B,21,L]
+            slots_act, obj_logits, act_logits = self.factor_composer(s_obj, s_act20)
+            bg_slot = 0.5 * (bg_obj + bg_act)
+            attn = self.factor_composer.compose_attn(attn_obj, attn_act)  # [B, 65, L]
         else:
-            slots_act, attn = slot_out
-            bg_slot = None
+            slot_out = self.slot_attention(x_flat)
+            if isinstance(slot_out, tuple) and len(slot_out) == 3:
+                slots_act, bg_slot, attn = slot_out
+            else:
+                slots_act, attn = slot_out
+                bg_slot = None
 
         attn_masks = self._build_attn_masks(attn, batch_size, new_seq_len, seq_len)
 
@@ -464,14 +611,21 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         if self.use_causal and self.tde_head is not None and z_ctx is not None:
             tde_out = self.tde_head(slots_for_head, z_ctx)
             actor_logits = tde_out["tde"]
+            if self.factorized_slots and self.factor_composer is not None and obj_logits is not None:
+                shared_res = self.factor_composer.shared_logits(slots_for_head, obj_logits, act_logits)
+                actor_logits = actor_logits + shared_res
             direct_tde = None
             if self.training and self.use_diffusion and self.diffuser is not None:
                 direct_tde = self.tde_head(slots_pre_diff, z_ctx)["tde"]
+                if self.factorized_slots and self.factor_composer is not None and obj_logits is not None:
+                    direct_tde = direct_tde + self.factor_composer.shared_logits(slots_pre_diff, obj_logits, act_logits)
             self.last_aux = {
                 "fac": tde_out["fac"],
                 "cf": tde_out["cf"],
-                "tde": tde_out["tde"],
+                "tde": actor_logits,
                 "direct_tde": direct_tde,
+                "obj_logits": obj_logits,
+                "act_logits": act_logits,
                 "ortho_loss": slot_orthogonality_loss(slots_for_head) if self.training else None,
                 "z_ctx": z_ctx,
                 "s_causal": slots_for_head,

@@ -329,18 +329,37 @@ class Engine(object):
             if 'slot' in self.args.model_name and (self.args.action_attn_weight > 0. or self.args.bg_attn_weight > 0. or self.args.obj_mask):
                 loss = loss + attn_loss
 
-            # Causal auxiliary losses + invariance (only when model exposes aux)
+            # Causal auxiliary losses + invariance + factorized marginal supervision
             model_unwrapped = _unwrap_model(self.model)
             aux = getattr(model_unwrapped, 'last_aux', None)
             if is_train and self.use_causal and isinstance(aux, dict) and aux:
                 cf = aux.get('cf', None)
                 direct_tde = aux.get('direct_tde', None)
                 ortho_loss = aux.get('ortho_loss', None)
+                obj_logits = aux.get('obj_logits', None)
+                act_logits = aux.get('act_logits', None)
                 if direct_tde is not None:
                     loss = loss + 0.5 * self._compute_actor_loss(direct_tde, batch['actor'], is_train=True)
                 if cf is not None:
                     # Auxiliary Town/background bias estimator (detached S_bg)
                     loss = loss + 0.3 * self._compute_actor_loss(cf, batch['actor'], is_train=True)
+                if obj_logits is not None and act_logits is not None and batch['actor'].size(-1) == 64:
+                    y64 = batch['actor']
+                    # Marginal object targets [B, 6]: c, c+, b, b+, p, p+
+                    y_obj = torch.stack([
+                        y64[:, 0:12].max(dim=-1).values,
+                        y64[:, 12:24].max(dim=-1).values,
+                        y64[:, 24:36].max(dim=-1).values,
+                        y64[:, 36:48].max(dim=-1).values,
+                        y64[:, 48:56].max(dim=-1).values,
+                        y64[:, 56:64].max(dim=-1).values,
+                    ], dim=-1)
+                    # Marginal trajectory targets [B, 20]: 12 vehicle + 8 pedestrian
+                    y_veh = torch.stack([y64[:, 0:12], y64[:, 12:24], y64[:, 24:36], y64[:, 36:48]], dim=1).max(dim=1).values
+                    y_ped = torch.stack([y64[:, 48:56], y64[:, 56:64]], dim=1).max(dim=1).values
+                    y_act = torch.cat([y_veh, y_ped], dim=-1)
+                    loss = loss + 0.35 * self._compute_actor_loss(obj_logits, y_obj, is_train=True)
+                    loss = loss + 0.35 * self._compute_actor_loss(act_logits, y_act, is_train=True)
                 if ortho_loss is not None:
                     # Inter-agent slot disentanglement (keeps c/b/p slots orthogonal)
                     ortho_w = self.causal_inv_weight * ortho_loss.float()
