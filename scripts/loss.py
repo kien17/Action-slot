@@ -151,10 +151,10 @@ class ActionSlotLoss(nn.Module):
         # Action-slot, background mask + negative mask
         elif self.attn_loss_type == 3:
             b, l, n, h, w = attn.shape
-
-            if self.args.bg_upsample != 1:
+            target_res = (bg_seg.shape[-2], bg_seg.shape[-1])
+            if (h, w) != target_res:
                 attn = attn.reshape(-1, 1, h, w)
-                attn = F.interpolate(attn, size=self.attention_res, mode='bilinear')
+                attn = F.interpolate(attn, size=target_res, mode='bilinear', align_corners=False)
                 _, _, h, w = attn.shape
                 attn = attn.reshape(b, l, n, h, w)
 
@@ -174,10 +174,10 @@ class ActionSlotLoss(nn.Module):
         # background mask only
         elif self.attn_loss_type == 4:
             b, l, n, h, w = attn.shape
-
-            if self.args.bg_upsample != 1:
+            target_res = (bg_seg.shape[-2], bg_seg.shape[-1])
+            if (h, w) != target_res:
                 attn = attn.reshape(-1, 1, h, w)
-                attn = F.interpolate(attn, size=self.attention_res, mode='bilinear')
+                attn = F.interpolate(attn, size=target_res, mode='bilinear', align_corners=False)
                 _, _, h, w = attn.shape
                 attn = attn.reshape(b, l, n, h, w)
 
