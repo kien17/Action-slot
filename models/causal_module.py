@@ -114,12 +114,15 @@ class ContextFusion(nn.Module):
 
 
 class ConfounderBank(nn.Module):
-    """EMA memory of context prototypes used as causal confounders.
+    """EMA memory of context prototypes used as causal confounders (v3).
 
-    The prototype matrix is a non-trainable buffer. During training each
-    context vector ``z_ctx`` is softly/hard assigned to its nearest prototype
-    (cosine similarity) and the assigned prototype is updated with an
-    exponential moving average. Updates are skipped in eval mode.
+    Fixes the v2 dead-prototype collapse (where hard argmax left 31/32 prototypes
+    unused) by combining:
+      1. Temperature-scaled soft assignment (`softmax(sim / tau)`) so all prototypes
+         receive smooth EMA updates proportional to cosine affinity.
+      2. Dead-prototype revival: any prototype whose EMA usage falls below
+         `1 / (4 * K)` is gently re-seeded toward random context vectors in the
+         batch so all K=32 Town/background confounders stay active and diverse.
     """
 
     def __init__(
@@ -127,6 +130,7 @@ class ConfounderBank(nn.Module):
         num_prototypes: int = 32,
         dim: int = 256,
         momentum: float = 0.99,
+        temperature: float = 0.15,
     ):
         super().__init__()
         if not 0.0 <= momentum <= 1.0:
@@ -135,9 +139,14 @@ class ConfounderBank(nn.Module):
         self.num_prototypes = num_prototypes
         self.dim = dim
         self.momentum = momentum
+        self.temperature = float(temperature)
 
         prototypes = F.normalize(torch.randn(num_prototypes, dim), dim=-1)
         self.register_buffer("prototypes", prototypes)
+        self.register_buffer(
+            "usage_ema",
+            torch.full((num_prototypes,), 1.0 / max(1, num_prototypes), dtype=torch.float32),
+        )
 
     def get_prototypes(
         self,
@@ -158,46 +167,51 @@ class ConfounderBank(nn.Module):
 
     @torch.no_grad()
     def update(self, z_ctx: torch.Tensor) -> None:
-        """EMA-update the prototypes with a batch of context vectors.
-
-        The assignment uses cosine similarity. Prototypes that receive no
-        assignment in the current batch are left unchanged.
-        """
+        """Soft-EMA update + dead-prototype revival in FP32."""
         if not self.training:
             return
 
-        # The memory is updated in FP32 even when the model runs in BF16.
-        z = F.normalize(z_ctx.detach().float(), dim=-1)
+        z = F.normalize(z_ctx.detach().float(), dim=-1)  # [B, D]
         prototypes = self.prototypes
         if prototypes.device != z.device:
             prototypes = prototypes.to(z.device)
             self.prototypes = prototypes
+            self.usage_ema = self.usage_ema.to(z.device)
         prototypes = prototypes.float()
 
-        similarity = z @ prototypes.t()          # [B, K]
-        assignment = similarity.argmax(dim=-1)    # [B]
+        # Temperature-scaled soft assignment: [B, K]
+        similarity = z @ prototypes.t()
+        weights = F.softmax(similarity / self.temperature, dim=-1)  # [B, K]
+        mass = weights.sum(dim=0)  # [K]
+        batch_usage = mass / max(1, z.size(0))
 
-        counts = torch.zeros(
-            self.num_prototypes, device=z.device, dtype=torch.float32
-        )
-        sums = torch.zeros(
-            self.num_prototypes, self.dim, device=z.device, dtype=torch.float32
-        )
-        counts.index_add_(0, assignment, torch.ones_like(assignment, dtype=torch.float32))
-        sums.index_add_(0, assignment, z)
+        # Update usage EMA
+        self.usage_ema.mul_(self.momentum).add_(batch_usage, alpha=1.0 - self.momentum)
 
-        occupied = counts > 0
-        if not occupied.any():
-            return
-
-        batch_mean = sums[occupied] / counts[occupied].unsqueeze(-1)
-        batch_mean = F.normalize(batch_mean, dim=-1)
-
+        # Soft weighted mean per prototype
+        weighted_sum = weights.t() @ z  # [K, D]
+        active = mass > 1e-4
         updated = prototypes.clone()
-        updated[occupied] = (
-            self.momentum * updated[occupied]
-            + (1.0 - self.momentum) * batch_mean
-        )
+        if active.any():
+            proto_mean = F.normalize(
+                weighted_sum[active] / mass[active].unsqueeze(-1).clamp(min=1e-6),
+                dim=-1,
+            )
+            updated[active] = (
+                self.momentum * updated[active]
+                + (1.0 - self.momentum) * proto_mean
+            )
+
+        # Revive dead prototypes (usage < 1 / (4*K)) with perturbed batch samples
+        dead_thresh = 0.25 / max(1, self.num_prototypes)
+        dead_idx = torch.nonzero(self.usage_ema < dead_thresh, as_tuple=False).squeeze(-1)
+        if dead_idx.numel() > 0 and z.size(0) > 0:
+            rand_src = torch.randint(0, z.size(0), (dead_idx.numel(),), device=z.device)
+            noise = torch.randn(dead_idx.numel(), self.dim, device=z.device) * 0.05
+            revived = F.normalize(z[rand_src] + noise, dim=-1)
+            updated[dead_idx] = revived
+            self.usage_ema[dead_idx] = 1.0 / max(1, self.num_prototypes)
+
         updated = F.normalize(updated, dim=-1)
         self.prototypes.copy_(updated)
 
@@ -249,9 +263,9 @@ class BackdoorDeconfounder(nn.Module):
             batch_first=True,
         )
 
-        # Per-channel gate from [S_act, ctx_expectation].
+        # Per-channel gate and NWGM fusion projection from [S_act, E[C]].
         self.gate = nn.Linear(2 * dim, dim)
-        self.proj = nn.Linear(dim, dim)
+        self.proj = nn.Linear(2 * dim, dim)
 
     def forward(self, s_act: torch.Tensor, z_ctx: torch.Tensor) -> torch.Tensor:
         """Return de-confounded slots ``s_causal`` of shape ``[B, N, dim]``."""
@@ -281,10 +295,9 @@ class BackdoorDeconfounder(nn.Module):
             need_weights=False,
         )                                                        # [B, N, D]
 
-        gate = torch.sigmoid(
-            self.gate(torch.cat([s_act, context_expectation], dim=-1))
-        )                                                        # [B, N, D]
-        delta = self.proj(s_act - context_expectation)           # [B, N, D]
+        fused = torch.cat([s_act, context_expectation], dim=-1)  # [B, N, 2*D]
+        gate = torch.sigmoid(self.gate(fused))                   # [B, N, D]
+        delta = self.proj(fused)                                 # [B, N, D]
         s_causal = self.norm_out(s_act + gate * delta)
         return s_causal
 

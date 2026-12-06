@@ -36,7 +36,7 @@ except Exception:
 from datasets.taco import TACO
 from model import generate_model
 from loss import ActionSlotLoss
-from losses_advanced import AsymmetricLoss, CausalInvarianceLoss, ModelEMA
+from losses_advanced import AsymmetricLoss, CausalInvarianceLoss, PairwiseInteractionLoss, ModelEMA
 from utils import AverageMeter
 
 
@@ -174,9 +174,11 @@ class Engine(object):
         # Diffusion loss weight
         self.diff_loss_weight = float(getattr(args, 'diff_loss_weight', 0.5))
 
-        # Phase 4 anti-overfitting: Mixup & Label Smoothing
+        # Phase 4 anti-overfitting: Mixup, Label Smoothing & Pairwise (x, x+) separation
         self.mixup_alpha = float(getattr(args, 'mixup_alpha', 0.0))
         self.label_smooth = float(getattr(args, 'label_smooth', 0.0))
+        self.pair_loss_weight = float(getattr(args, 'pair_loss_weight', 0.0))
+        self.pair_loss = PairwiseInteractionLoss(margin=1.0).to(self.device) if self.pair_loss_weight > 0.0 else None
 
         # AMP / grad accumulation
         self.grad_accum = max(1, int(getattr(args, 'grad_accum', 1)))
@@ -322,6 +324,8 @@ class Engine(object):
                 self.bg_attn_loss_epoch += float(bg_attn_loss.detach().item())
 
             loss = actor_loss_main.float() + self.args.ego_loss_weight * ego_loss.float()
+            if is_train and self.pair_loss is not None:
+                loss = loss + self.pair_loss_weight * self.pair_loss(pred_actor, batch['actor'])
             if 'slot' in self.args.model_name and (self.args.action_attn_weight > 0. or self.args.bg_attn_weight > 0. or self.args.obj_mask):
                 loss = loss + attn_loss
 

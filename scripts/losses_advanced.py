@@ -25,6 +25,7 @@ import torch.nn.functional as F
 __all__ = [
     "AsymmetricLoss",
     "CausalInvarianceLoss",
+    "PairwiseInteractionLoss",
     "ModelEMA",
 ]
 
@@ -124,6 +125,48 @@ class AsymmetricLoss(nn.Module):
             f"gamma_neg={self.gamma_neg}, gamma_pos={self.gamma_pos}, "
             f"clip={self.clip}, reduction={self.reduction!r}"
         )
+
+
+class PairwiseInteractionLoss(nn.Module):
+    """Pairwise margin loss separating mutually exclusive (x, x+) actor pairs in TACO.
+
+    In TACO 64-class, non-interactive vs ego-interactive trajectories
+    (c/c+: 0..11 vs 12..23, b/b+: 24..35 vs 36..47, p/p+: 48..55 vs 56..63)
+    are ~99% mutually exclusive on the same trajectory. This loss enforces a
+    logit margin whenever one side is active and its counterpart is inactive,
+    directly curing b <-> b+ confusion.
+    """
+
+    def __init__(self, margin: float = 1.0) -> None:
+        super().__init__()
+        self.margin = float(margin)
+        non_int = list(range(0, 12)) + list(range(24, 36)) + list(range(48, 56))
+        inter = list(range(12, 24)) + list(range(36, 48)) + list(range(56, 64))
+        self.register_buffer("idx_non", torch.tensor(non_int, dtype=torch.long), persistent=False)
+        self.register_buffer("idx_int", torch.tensor(inter, dtype=torch.long), persistent=False)
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        if logits.size(-1) != 64:
+            return logits.new_zeros((), dtype=torch.float32)
+        logits = logits.float()
+        targets = targets.to(device=logits.device, dtype=torch.float32)
+        idx_non = self.idx_non.to(logits.device)
+        idx_int = self.idx_int.to(logits.device)
+
+        l_non = logits[:, idx_non]   # [B, 32]
+        l_int = logits[:, idx_int]   # [B, 32]
+        y_non = targets[:, idx_non]
+        y_int = targets[:, idx_int]
+
+        # Pure non-interactive (y_non > 0.5 and y_int < 0.5): push l_non > l_int + margin
+        mask_non = (y_non > 0.5) & (y_int < 0.5)
+        # Pure interactive (y_int > 0.5 and y_non < 0.5): push l_int > l_non + margin
+        mask_int = (y_int > 0.5) & (y_non < 0.5)
+
+        loss_non = F.softplus(l_int - l_non + self.margin) * mask_non.float()
+        loss_int = F.softplus(l_non - l_int + self.margin) * mask_int.float()
+        denom = (mask_non.float().sum() + mask_int.float().sum()).clamp(min=1.0)
+        return (loss_non.sum() + loss_int.sum()) / denom
 
 
 class CausalInvarianceLoss(nn.Module):

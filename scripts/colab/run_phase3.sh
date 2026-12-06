@@ -9,24 +9,26 @@ BATCH_SIZE="${BATCH_SIZE:-8}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
 EPOCHS="${EPOCHS:-60}"
 VAL_EVERY="${VAL_EVERY:-5}"
-NUM_WORKERS="${NUM_WORKERS:-8}"
+NUM_WORKERS="${NUM_WORKERS:-10}"
 DIFF_LAYERS="${DIFF_LAYERS:-2}"
-MIXUP_ALPHA="${MIXUP_ALPHA:-0.3}"
-LABEL_SMOOTH="${LABEL_SMOOTH:-0.05}"
+MIXUP_ALPHA="${MIXUP_ALPHA:-0.15}"
+LABEL_SMOOTH="${LABEL_SMOOTH:-0.03}"
+PAIR_LOSS_W="${PAIR_LOSS_W:-0.25}"
 MULTI_CLIP="${MULTI_CLIP:-1}"
 TS="$(date +%d%m%Y_%H%M)"
-EXP_NAME="${EXP_NAME:-phase3v2_causal_diff_L${DIFF_LAYERS}_64c_${TS}}"
+EXP_NAME="${EXP_NAME:-phase3v3_fpn_tl_causal_diff_L${DIFF_LAYERS}_64c_${TS}}"
 RESUME_ARG=""
 if [ -n "${RESUME_PATH:-}" ]; then
   RESUME_ARG="--resume ${RESUME_PATH}"
 fi
 
-echo "=== [Phase 3] Full Causal-Diff Action-Slot (L=${DIFF_LAYERS}, ~6.48M params) ==="
+echo "=== [Phase 3 v3] X3D-M + FPN(16x48) + TokenLearner + Causal-v3 + Masked-Slot Diffusion ==="
 python train_taco.py \
   --dataset taco \
   --root "${DATA_ROOT}" \
   --model_name causal_diff_action_slot \
   --backbone x3d \
+  --use_fpn \
   --num_slots 64 \
   --allocated_slot \
   --bg_slot \
@@ -36,6 +38,7 @@ python train_taco.py \
   --slot_iters 3 \
   --learnable_slots \
   --loss_type asl \
+  --pair_loss_weight "${PAIR_LOSS_W}" \
   --use_ema \
   --video_aug \
   --mixup_alpha "${MIXUP_ALPHA}" \
@@ -49,7 +52,7 @@ python train_taco.py \
   --diff_steps 1000 \
   --ddim_steps 6 \
   --diff_ensemble 3 \
-  --diff_loss_weight 0.1 \
+  --diff_loss_weight 0.15 \
   --multi_clip_eval "${MULTI_CLIP}" \
   --batch_size "${BATCH_SIZE}" \
   --grad_accum "${GRAD_ACCUM}" \

@@ -195,6 +195,7 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         # Config
         self.use_causal = bool(getattr(args, "use_causal", False))
         self.use_diffusion = bool(getattr(args, "use_diffusion", False))
+        self.use_fpn = bool(getattr(args, "use_fpn", False))
         self.slot_iters = int(getattr(args, "slot_iters", 1))
         self.learnable_slots = bool(getattr(args, "learnable_slots", False))
         self.diff_ensemble = int(getattr(args, "diff_ensemble", 1))
@@ -207,10 +208,15 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         self.backbone_name = backbone
         self.is_dino_backbone = backbone.startswith("dinov")
 
-        # TACO resolution defaults (matches original action_slot for x3d+taco)
+        # TACO resolution defaults (matches original action_slot for x3d+taco;
+        # FPN fuses Stage 4 16x48 + Stage 5 8x24 for 4x sharper small-object pixels)
         if (getattr(args, "dataset", "taco") == "oats" or getattr(args, "pretrain", "") == "oats") and getattr(args, "pretrain", "") != "taco":
             self.resolution = (7, 7)
             self.resolution3d = (16, 7, 7)
+            self.use_fpn = False
+        elif self.use_fpn and not self.is_dino_backbone:
+            self.resolution = (16, 48)
+            self.resolution3d = (16, 16, 48)
         else:
             self.resolution = (8, 24)
             self.resolution3d = (16, 8, 24)
@@ -247,13 +253,36 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         else:
             self.conv3d_ego = None
 
-        # Actor feature projection
+        # Actor feature projection (+ optional Multi-Scale FPN Stage4 16x48 + Stage5 8x24)
         self.conv3d = nn.Sequential(
             nn.ReLU(),
             nn.BatchNorm3d(self.in_c),
             nn.Conv3d(self.in_c, self.hidden_dim, (1, 1, 1), stride=1),
             nn.ReLU(),
         )
+        if self.use_fpn and not self.is_dino_backbone:
+            # X3D-M / X3D-L Stage 4 outputs 96 channels at [T=16, H=16, W=48]
+            self.fpn_lat4 = nn.Sequential(
+                nn.ReLU(),
+                nn.BatchNorm3d(96),
+                nn.Conv3d(96, self.hidden_dim, (1, 1, 1), stride=1, bias=False),
+            )
+            self.fpn_smooth = nn.Sequential(
+                nn.BatchNorm3d(self.hidden_dim),
+                nn.ReLU(),
+                nn.Conv3d(
+                    self.hidden_dim,
+                    self.hidden_dim,
+                    kernel_size=(1, 3, 3),
+                    padding=(0, 1, 1),
+                    bias=False,
+                ),
+                nn.BatchNorm3d(self.hidden_dim),
+                nn.ReLU(),
+            )
+        else:
+            self.fpn_lat4 = None
+            self.fpn_smooth = None
 
         # Slot attention
         n_slots = (num_slots + 1) if getattr(args, "bg_slot", False) else num_slots
@@ -336,15 +365,21 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         )
 
     def _forward_backbone(self, x):
-        """x: list[T] of [B,3,H,W] or tensor [B,3,T,H,W]. Returns feat [B,C,T,H,W]."""
+        """x: list[T] of [B,3,H,W] or tensor [B,3,T,H,W].
+        Returns (feat5, feat4) when use_fpn=True (X3D), else (feat5, None).
+        """
         if isinstance(x, list):
             x = torch.stack(x, dim=0)  # [T,B,3,H,W]
             x = x.permute(1, 2, 0, 3, 4).contiguous()  # [B,3,T,H,W]
         if self.is_dino_backbone:
-            return self.resnet(x)
-        for blk in self.resnet:
+            return self.resnet(x), None
+        feat4 = None
+        num_blks = len(self.resnet)
+        for idx, blk in enumerate(self.resnet):
             x = blk(x)
-        return x
+            if self.use_fpn and idx == num_blks - 2:
+                feat4 = x
+        return x, feat4
 
     def _build_attn_masks(self, attn, batch_size: int, new_seq_len: int, seq_len: int):
         # attn: [B, N_slots, thw]
@@ -369,7 +404,7 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         batch_size = x[0].shape[0] if isinstance(x, list) else x.shape[0]
 
         # Backbone
-        feat = self._forward_backbone(x)  # [B, C, T, H, W]
+        feat, feat4 = self._forward_backbone(x)  # feat5: [B, 192, T, 8, 24], feat4: [B, 96, T, 16, 48] or None
         feat = self.drop(feat)
 
         # Ego feature
@@ -381,8 +416,13 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
 
         new_seq_len = feat.shape[2]
 
-        # Actor spatial-temporal features
-        x_actor = self.conv3d(feat)  # [B, D, T, H, W]
+        # Actor spatial-temporal features (+ Multi-Scale FPN 16x48 when enabled)
+        x_actor = self.conv3d(feat)  # [B, D, T, 8, 24]
+        if self.use_fpn and feat4 is not None and self.fpn_lat4 is not None:
+            x_actor_up = F.interpolate(
+                x_actor, size=feat4.shape[2:], mode="trilinear", align_corners=False
+            )
+            x_actor = self.fpn_smooth(self.fpn_lat4(feat4) + x_actor_up)  # [B, D, T, 16, 48]
         f_3d = x_actor.permute(0, 2, 3, 4, 1).contiguous()  # [B,T,H,W,D]
         x_flat = torch.reshape(f_3d, (batch_size, new_seq_len, self.resolution[0], self.resolution[1], -1))
 

@@ -351,17 +351,15 @@ class TACO(Dataset):
         if self.args.plot:
             data['raw'] = to_np_no_norm(data['raw'])
 
-        # Apply one shared set of ColorJitter + mild Spatial Crop parameters to
-        # the whole clip (and aligned bg_seg) so 16 frames stay consistent.
+        # Apply one shared set of ColorJitter + very mild Spatial Crop parameters to
+        # the whole clip (and aligned bg_seg) so tiny edge actors (b, p) are preserved.
         if self.split == 'train' and getattr(self.args, 'video_aug', False):
             data['videos'], data['bg_seg'] = apply_consistent_spatial_crop(
-                data['videos'], data['bg_seg'], scale_range=(0.88, 1.0)
+                data['videos'], data['bg_seg'], scale_range=(0.94, 1.0)
             )
             data['videos'] = apply_consistent_color_jitter(data['videos'])
 
         data['videos'] = to_np(data['videos'], self.args.model_name, self.args.backbone)
-        if self.split == 'train' and getattr(self.args, 'video_aug', False):
-            data['videos'] = apply_consistent_random_erasing(data['videos'], prob=0.25)
         data['bg_seg'] = to_np_no_norm(data['bg_seg'])
         return data
 

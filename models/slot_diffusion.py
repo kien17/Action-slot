@@ -312,12 +312,61 @@ class DiTSlotBlock(nn.Module):
         return x
 
 
-class SlotDiffusionRefiner(nn.Module):
-    """Latent slot diffusion refiner (x0-prediction) conditioned on causal slots and video.
+class TokenLearner3D(nn.Module):
+    """Spatial-Temporal TokenLearner (adapted from Ryoo et al., NeurIPS 2021).
 
-    - Conditions on causal slot features (residual add) and pooled 3D video features.
-    - Trains with cosine schedule (T=1000) to predict clean slot targets (x0).
-    - Evaluates with deterministic DDIM (ddim_steps) over `ensemble` trajectories.
+    Pools time 16->8 while preserving full high-res spatial grid (e.g. 16x48),
+    then learns `num_tokens` spatial attention maps per frame to select sharp
+    foreground/object tokens instead of blurring tiny bikes (b) and pedestrians (p)
+    into empty road via blind spatial pooling.
+    """
+
+    def __init__(self, dim: int = 256, num_tokens: int = 32):
+        super().__init__()
+        self.dim = dim
+        self.num_tokens = num_tokens
+        self.time_pool = nn.AvgPool3d(kernel_size=(2, 1, 1), stride=(2, 1, 1))
+        hidden = max(64, dim // 4)
+        self.attn_net = nn.Sequential(
+            nn.Conv2d(dim, hidden, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, hidden),
+            nn.GELU(),
+            nn.Conv2d(hidden, num_tokens, kernel_size=1, bias=True),
+        )
+        self.out_proj = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, dim),
+        )
+
+    def forward(self, f_3d: torch.Tensor) -> torch.Tensor:
+        """f_3d: [B, T, H, W, D] -> returns [B, T' * num_tokens, D]."""
+        if f_3d.dim() != 5:
+            raise ValueError(f"f_3d must be [B,T,H,W,D], got shape {tuple(f_3d.shape)}")
+        b, t, h, w, d = f_3d.shape
+        # [B, D, T, H, W] -> temporal pool [B, D, T', H, W]
+        x = f_3d.permute(0, 4, 1, 2, 3).contiguous()
+        x = self.time_pool(x)
+        _, _, tp, hp, wp = x.shape
+        # Per-frame spatial TokenLearner: [B*T', D, H, W]
+        x_2d = x.permute(0, 2, 1, 3, 4).reshape(b * tp, d, hp, wp)
+        attn_logits = self.attn_net(x_2d).flatten(2)          # [B*T', S, H*W]
+        attn = F.softmax(attn_logits, dim=-1)                 # [B*T', S, H*W]
+        feats = x_2d.flatten(2).transpose(1, 2)               # [B*T', H*W, D]
+        tokens = torch.bmm(attn, feats)                       # [B*T', S, D]
+        tokens = tokens.reshape(b, tp * self.num_tokens, d)   # [B, T'*S, D]
+        return self.out_proj(tokens)
+
+
+class SlotDiffusionRefiner(nn.Module):
+    """Latent slot diffusion refiner (v3: TokenLearner3D + Masked-Slot Denoising).
+
+    Fixes v2 identity-shortcut collapse (where adding unmasked s_causal at the
+    output allowed out_proj(h)->0 to achieve ~0 MSE):
+      - Randomly masks 40% of slots in BOTH `s_cond` AND the residual skip during
+        training, replacing them with a learnable `[MASK]` slot token.
+      - Uses TokenLearner3D to extract 32 sharp adaptive foreground tokens per
+        pooled frame from high-res (16x48) video features.
+      - Evaluates with gentle SDEdit DDIM (t_start=250, 6 steps x 3 ensemble).
 
     Interface contract:
       forward_train(s_causal, f_3d, targets) -> (s_0_pred, diff_mse_loss)
@@ -335,6 +384,7 @@ class SlotDiffusionRefiner(nn.Module):
         ddim_steps: int = 6,
         ensemble: int = 3,
         dropout: float = 0.1,
+        num_video_tokens: int = 32,
     ):
         super().__init__()
         self.dim = dim
@@ -350,15 +400,15 @@ class SlotDiffusionRefiner(nn.Module):
         # Timestep embedding
         self.time_embed = TimestepEmbedder(dim)
 
-        # Condition projections
+        # Condition projection + learnable masked-slot token
         self.cond_proj = nn.Sequential(
             nn.LayerNorm(dim),
             nn.Linear(dim, dim),
         )
-        self.video_proj = nn.Sequential(
-            nn.LayerNorm(dim),
-            nn.Linear(dim, dim),
-        )
+        self.mask_slot = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
+
+        # Adaptive high-res video tokenizer (TokenLearner3D)
+        self.token_learner = TokenLearner3D(dim=dim, num_tokens=num_video_tokens)
 
         # Denoiser blocks
         self.blocks = nn.ModuleList(
@@ -375,50 +425,38 @@ class SlotDiffusionRefiner(nn.Module):
         self.out_norm = nn.LayerNorm(dim)
         self.out_proj = nn.Linear(dim, dim)
 
-        # Lightweight residual diffusion settings (leak-free feature-space diffusion).
-        # Use moderate-to-high noise range t in [0, max_noise_t) matching SDEdit DDIM eval.
+        # Masked-slot diffusion settings
         self.max_noise_t = min(500, self.timesteps)
-        self.cond_drop_prob = 0.2
-
-        # Pool ONLY time (16->8) and preserve full 8x24 spatial resolution so tiny
-        # single pedestrians (p) and single motorbikes (b) are NOT blurred before Cross-Attn.
-        self.video_pool = nn.AvgPool3d(kernel_size=(2, 1, 1), stride=(2, 1, 1))
+        self.eval_start_t = min(250, self.max_noise_t - 1)
+        self.slot_mask_prob = 0.40
+        self.cond_drop_prob = 0.15
 
     @property
     def device(self) -> torch.device:
         return self.out_proj.weight.device
 
     def _pool_video(self, f_3d: torch.Tensor) -> torch.Tensor:
-        """Pool and flatten video features to tokens.
-
-        Args:
-            f_3d: [B, T, H, W, D]
-        Returns:
-            [B, M, D] where M = pooled_T * pooled_H * pooled_W
-        """
-        if f_3d.dim() != 5:
-            raise ValueError(f"f_3d must be [B,T,H,W,D], got shape {tuple(f_3d.shape)}")
-        # [B, D, T, H, W]
-        x = f_3d.permute(0, 4, 1, 2, 3).contiguous()
-        x = self.video_pool(x)
-        x = x.permute(0, 2, 3, 4, 1).contiguous()  # [B, T', H', W', D]
-        x = x.view(x.shape[0], -1, x.shape[-1])
-        return self.video_proj(x)
+        """Extract adaptive foreground tokens via TokenLearner3D: [B, T'*S, D]."""
+        return self.token_learner(f_3d)
 
     def _denoise(
         self,
         x_t: torch.Tensor,
         t: torch.Tensor,
-        s_causal: torch.Tensor,
+        s_cond: torch.Tensor,
         f_3d: torch.Tensor,
         v_tokens: torch.Tensor | None = None,
-        cond_scale: torch.Tensor | None = None,
+        cond_keep_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Predict clean refined slots x0 from noisy slots x_t (0% label leakage)."""
-        t_emb = self.time_embed(t)  # [B,D]
-        cond = self.cond_proj(s_causal)
-        if cond_scale is not None:
-            cond = cond * cond_scale
+        """Predict clean refined slots x0 from noisy slots x_t (0% identity shortcut)."""
+        t_emb = self.time_embed(t)  # [B, D]
+        if cond_keep_mask is not None:
+            mask_tok = self.mask_slot.to(device=s_cond.device, dtype=s_cond.dtype)
+            s_base = s_cond * cond_keep_mask + mask_tok * (1.0 - cond_keep_mask)
+        else:
+            s_base = s_cond
+
+        cond = self.cond_proj(s_base)
         h = x_t + cond
         if v_tokens is None:
             v_tokens = self._pool_video(f_3d)
@@ -426,58 +464,51 @@ class SlotDiffusionRefiner(nn.Module):
         for block in self.blocks:
             h = block(h, t_emb, v_tokens)
         h = self.out_norm(h)
-        x0_pred = self.out_proj(h)
-        # Residual prediction around causal slots stabilizes training.
-        x0_pred = s_causal + x0_pred
+        # Residual around s_base (masked slots have NO shortcut to s_target!).
+        x0_pred = s_base + self.out_proj(h)
         return x0_pred
 
     def forward_train(
         self, s_causal: torch.Tensor, f_3d: torch.Tensor, targets: torch.Tensor | None = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Leak-free training pass: diffuse clean causal slot features (never labels y),
-        denoise using Self-Attn [64x64] + Cross-Attn [64x384] to video f_3d.
-
-        Args:
-            s_causal: [B, N, D]
-            f_3d: [B, T, H, W, D]
-            targets: unused (kept in signature for interface compatibility; zero label leakage)
-        Returns:
-            s_0_pred: [B, N, D]
-            diff_mse_loss: scalar tensor
-        """
+        """Leak-free masked-slot diffusion training pass."""
         if s_causal.dim() != 3:
             raise ValueError(f"s_causal must be [B,N,D], got {tuple(s_causal.shape)}")
-        B = s_causal.shape[0]
+        B, N, _ = s_causal.shape
         device = s_causal.device
 
-        # Target is clean detached causal slot features — contains ZERO ground-truth labels y.
+        # Target is clean detached causal slot features — zero label leakage.
         s_target = s_causal.detach()
 
-        # Sample timesteps in [1, max_noise_t) matching SDEdit eval distribution.
+        # Sample timesteps in [1, max_noise_t).
         t = torch.randint(1, max(2, self.max_noise_t), (B,), device=device, dtype=torch.long)
         noise = torch.randn_like(s_target)
         s_t = self.schedule.q_sample(s_target, t, noise)
 
-        # Condition dropout forces denoiser to rely on video cross-attn & inter-slot self-attn.
-        if self.training and self.cond_drop_prob > 0.0:
-            keep = (torch.rand((B, 1, 1), device=device) >= self.cond_drop_prob).to(s_causal.dtype)
+        # Per-slot masking (40%) + whole-sample cond drop (15%) eliminates identity shortcut.
+        if self.training:
+            slot_keep = (torch.rand((B, N, 1), device=device) >= self.slot_mask_prob)
+            sample_keep = (torch.rand((B, 1, 1), device=device) >= self.cond_drop_prob)
+            keep_mask = (slot_keep & sample_keep).to(s_causal.dtype)
         else:
-            keep = None
+            keep_mask = None
 
-        # x0 prediction.
-        s0_pred = self._denoise(s_t, t, s_causal, f_3d, cond_scale=keep)
+        # x0 prediction
+        s0_pred = self._denoise(s_t, t, s_causal, f_3d, cond_keep_mask=keep_mask)
 
-        # Latent denoising MSE regularizer (FP32 for AMP safety).
-        loss = F.mse_loss(s0_pred.float(), s_target.float())
+        # Weight masked slots 2x in MSE so denoiser actively learns cross-attn reconstruction.
+        if keep_mask is not None:
+            w = 1.0 + (1.0 - keep_mask.float())  # 2.0 on masked slots, 1.0 on unmasked
+            loss = ((s0_pred.float() - s_target.float()) ** 2 * w).mean()
+        else:
+            loss = F.mse_loss(s0_pred.float(), s_target.float())
         return s0_pred, loss
 
     def _ddim_timesteps(self, steps: int, device: torch.device) -> List[int]:
         steps = max(1, int(steps))
-        t_start = max(1, self.max_noise_t - 1)
-        # Even spacing in [0, t_start], descending (high noise -> low noise).
+        t_start = max(1, self.eval_start_t)
         ts = torch.linspace(t_start, 0, steps, device=device)
         ts_list = [int(x.item()) for x in ts]
-        # Deduplicate while preserving order.
         seen = set()
         ordered: List[int] = []
         for t in ts_list:
