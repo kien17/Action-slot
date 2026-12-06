@@ -471,21 +471,29 @@ class SlotDiffusionRefiner(nn.Module):
     def forward_train(
         self, s_causal: torch.Tensor, f_3d: torch.Tensor, targets: torch.Tensor | None = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Leak-free masked-slot diffusion training pass."""
+        """Two-pass leak-free diffusion training (shared TokenLearner3D video tokens):
+          1. Clean-conditioned refinement pass -> s0_refined for main ASL classification
+             (0% blindfolded slots corrupting slot_head / SlotAttention gradients).
+          2. Masked-slot reconstruction pass (40% slots masked on BOTH s_cond & residual
+             skip) -> diff_mse_loss only (eliminates identity shortcut and forces DiT +
+             TokenLearner3D to genuinely attend to high-res video features).
+        """
         if s_causal.dim() != 3:
             raise ValueError(f"s_causal must be [B,N,D], got {tuple(s_causal.shape)}")
         B, N, _ = s_causal.shape
         device = s_causal.device
 
-        # Target is clean detached causal slot features — zero label leakage.
         s_target = s_causal.detach()
+        v_tokens = self._pool_video(f_3d)
 
-        # Sample timesteps in [1, max_noise_t).
-        t = torch.randint(1, max(2, self.max_noise_t), (B,), device=device, dtype=torch.long)
-        noise = torch.randn_like(s_target)
-        s_t = self.schedule.q_sample(s_target, t, noise)
+        # Pass 1: Clean-conditioned refinement (gentle noise t in [1, eval_start_t]) for main ASL.
+        t_ref = torch.randint(1, max(2, self.eval_start_t + 1), (B,), device=device, dtype=torch.long)
+        s_t_ref = self.schedule.q_sample(s_target, t_ref, torch.randn_like(s_target))
+        s0_refined = self._denoise(s_t_ref, t_ref, s_causal, f_3d, v_tokens=v_tokens, cond_keep_mask=None)
 
-        # Per-slot masking (40%) + whole-sample cond drop (15%) eliminates identity shortcut.
+        # Pass 2: Masked-slot denoising (40% per-slot mask + 15% sample drop) for diff_loss ONLY.
+        t_mask = torch.randint(1, max(2, self.max_noise_t), (B,), device=device, dtype=torch.long)
+        s_t_mask = self.schedule.q_sample(s_target, t_mask, torch.randn_like(s_target))
         if self.training:
             slot_keep = (torch.rand((B, N, 1), device=device) >= self.slot_mask_prob)
             sample_keep = (torch.rand((B, 1, 1), device=device) >= self.cond_drop_prob)
@@ -493,16 +501,15 @@ class SlotDiffusionRefiner(nn.Module):
         else:
             keep_mask = None
 
-        # x0 prediction
-        s0_pred = self._denoise(s_t, t, s_causal, f_3d, cond_keep_mask=keep_mask)
-
-        # Weight masked slots 2x in MSE so denoiser actively learns cross-attn reconstruction.
+        s0_masked = self._denoise(
+            s_t_mask, t_mask, s_causal.detach(), f_3d, v_tokens=v_tokens, cond_keep_mask=keep_mask
+        )
         if keep_mask is not None:
-            w = 1.0 + (1.0 - keep_mask.float())  # 2.0 on masked slots, 1.0 on unmasked
-            loss = ((s0_pred.float() - s_target.float()) ** 2 * w).mean()
+            w = 1.0 + (1.0 - keep_mask.float())  # 2x weight on masked slots
+            loss = ((s0_masked.float() - s_target.float()) ** 2 * w).mean()
         else:
-            loss = F.mse_loss(s0_pred.float(), s_target.float())
-        return s0_pred, loss
+            loss = F.mse_loss(s0_masked.float(), s_target.float())
+        return s0_refined, loss
 
     def _ddim_timesteps(self, steps: int, device: torch.device) -> List[int]:
         steps = max(1, int(steps))

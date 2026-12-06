@@ -261,13 +261,14 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
             nn.ReLU(),
         )
         if self.use_fpn and not self.is_dino_backbone:
-            # X3D-M / X3D-L Stage 4 outputs 96 channels at [T=16, H=16, W=48]
+            # X3D-M / X3D-L Stage 4 outputs 96 channels at [T=16, H=16, W=48].
+            # Zero-initialized residual gate ensures Epoch 0 starts with 100%
+            # pretrained Stage 5 semantics upsampled to 16x48, then smoothly
+            # injects fine-grained Stage 4 detail for small bikes (b) & peds (p).
             self.fpn_lat4 = nn.Sequential(
                 nn.ReLU(),
                 nn.BatchNorm3d(96),
                 nn.Conv3d(96, self.hidden_dim, (1, 1, 1), stride=1, bias=False),
-            )
-            self.fpn_smooth = nn.Sequential(
                 nn.BatchNorm3d(self.hidden_dim),
                 nn.ReLU(),
                 nn.Conv3d(
@@ -278,11 +279,11 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
                     bias=False,
                 ),
                 nn.BatchNorm3d(self.hidden_dim),
-                nn.ReLU(),
             )
+            self.fpn_gate = nn.Parameter(torch.zeros(1, self.hidden_dim, 1, 1, 1))
         else:
             self.fpn_lat4 = None
-            self.fpn_smooth = None
+            self.fpn_gate = None
 
         # Slot attention
         n_slots = (num_slots + 1) if getattr(args, "bg_slot", False) else num_slots
@@ -422,7 +423,7 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
             x_actor_up = F.interpolate(
                 x_actor, size=feat4.shape[2:], mode="trilinear", align_corners=False
             )
-            x_actor = self.fpn_smooth(self.fpn_lat4(feat4) + x_actor_up)  # [B, D, T, 16, 48]
+            x_actor = F.relu(x_actor_up + self.fpn_gate * self.fpn_lat4(feat4))  # [B, D, T, 16, 48]
         f_3d = x_actor.permute(0, 2, 3, 4, 1).contiguous()  # [B,T,H,W,D]
         x_flat = torch.reshape(f_3d, (batch_size, new_seq_len, self.resolution[0], self.resolution[1], -1))
 
