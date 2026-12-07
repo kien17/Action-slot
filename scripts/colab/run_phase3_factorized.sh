@@ -41,7 +41,8 @@ python train_taco.py \
   --bg_slot \
   --bg_mask \
   --action_attn_weight 0.0 \
-  --bg_attn_weight 0.5 \
+  --bg_attn_weight 0.2 \
+  --ego_loss_weight 0.1 \
   --slot_iters 3 \
   --learnable_slots \
   --loss_type asl \
