@@ -6,15 +6,36 @@ cd "${SCRIPT_DIR}/.."
 
 BACKBONE="${BACKBONE:-x3d}"
 DATA_ROOT="${DATA_ROOT:-/content/taco_dataset}"
-BATCH_SIZE="${BATCH_SIZE:-8}"
+if [ "${BACKBONE}" = "x3d_l" ]; then
+  DEFAULT_BS=14
+  DEFAULT_EPOCHS=48
+  DEFAULT_VAL_EVERY=3
+  DEFAULT_MIXUP=0.35
+  DEFAULT_BB_LR_MULT=0.4
+  DEFAULT_WD=0.12
+else
+  DEFAULT_BS=8
+  DEFAULT_EPOCHS=60
+  DEFAULT_VAL_EVERY=5
+  DEFAULT_MIXUP=0.25
+  DEFAULT_BB_LR_MULT=1.0
+  DEFAULT_WD=0.08
+fi
+BATCH_SIZE="${BATCH_SIZE:-${DEFAULT_BS}}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
-EPOCHS="${EPOCHS:-60}"
-VAL_EVERY="${VAL_EVERY:-5}"
+EPOCHS="${EPOCHS:-${DEFAULT_EPOCHS}}"
+VAL_EVERY="${VAL_EVERY:-${DEFAULT_VAL_EVERY}}"
 NUM_WORKERS="${NUM_WORKERS:-10}"
 DIFF_LAYERS="${DIFF_LAYERS:-2}"
-MIXUP_ALPHA="${MIXUP_ALPHA:-0.25}"
+LR="${LR:-5e-4}"
+BACKBONE_LR_MULT="${BACKBONE_LR_MULT:-${DEFAULT_BB_LR_MULT}}"
+WD="${WD:-${DEFAULT_WD}}"
+WARMUP_EPOCHS="${WARMUP_EPOCHS:-5}"
+MIXUP_ALPHA="${MIXUP_ALPHA:-${DEFAULT_MIXUP}}"
 LABEL_SMOOTH="${LABEL_SMOOTH:-0.05}"
 PAIR_LOSS_W="${PAIR_LOSS_W:-0.20}"
+EGO_LOSS_W="${EGO_LOSS_W:-0.1}"
+BG_ATTN_W="${BG_ATTN_W:-0.2}"
 TDE_ALPHA="${TDE_ALPHA:-0.1}"
 MULTI_CLIP="${MULTI_CLIP:-1}"
 TS="$(date +%d%m%Y_%H%M)"
@@ -41,8 +62,8 @@ python train_taco.py \
   --bg_slot \
   --bg_mask \
   --action_attn_weight 0.0 \
-  --bg_attn_weight 0.2 \
-  --ego_loss_weight 0.1 \
+  --bg_attn_weight "${BG_ATTN_W}" \
+  --ego_loss_weight "${EGO_LOSS_W}" \
   --slot_iters 3 \
   --learnable_slots \
   --loss_type asl \
@@ -67,10 +88,10 @@ python train_taco.py \
   --epochs "${EPOCHS}" \
   --val_every "${VAL_EVERY}" \
   --save_every 5 \
-  --lr 5e-4 \
-  --backbone_lr_mult 1.0 \
-  --wd 0.08 \
-  --warmup_epochs 5 \
+  --lr "${LR}" \
+  --backbone_lr_mult "${BACKBONE_LR_MULT}" \
+  --wd "${WD}" \
+  --warmup_epochs "${WARMUP_EPOCHS}" \
   --amp \
   --grad_clip 1.0 \
   --num_workers "${NUM_WORKERS}" \
