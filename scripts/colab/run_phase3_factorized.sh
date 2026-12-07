@@ -8,11 +8,12 @@ BACKBONE="${BACKBONE:-x3d}"
 DATA_ROOT="${DATA_ROOT:-/content/taco_dataset}"
 if [ "${BACKBONE}" = "x3d_l" ]; then
   DEFAULT_BS=14
-  DEFAULT_EPOCHS=48
-  DEFAULT_VAL_EVERY=3
-  DEFAULT_MIXUP=0.35
-  DEFAULT_BB_LR_MULT=0.4
-  DEFAULT_WD=0.12
+  DEFAULT_EPOCHS=36
+  DEFAULT_VAL_EVERY=2
+  DEFAULT_MIXUP=0.25
+  DEFAULT_BB_LR_MULT=1.0
+  DEFAULT_WD=0.10
+  DEFAULT_EGO_W=0.3
 else
   DEFAULT_BS=8
   DEFAULT_EPOCHS=60
@@ -20,6 +21,7 @@ else
   DEFAULT_MIXUP=0.25
   DEFAULT_BB_LR_MULT=1.0
   DEFAULT_WD=0.08
+  DEFAULT_EGO_W=0.3
 fi
 BATCH_SIZE="${BATCH_SIZE:-${DEFAULT_BS}}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}"
@@ -34,12 +36,13 @@ WARMUP_EPOCHS="${WARMUP_EPOCHS:-5}"
 MIXUP_ALPHA="${MIXUP_ALPHA:-${DEFAULT_MIXUP}}"
 LABEL_SMOOTH="${LABEL_SMOOTH:-0.05}"
 PAIR_LOSS_W="${PAIR_LOSS_W:-0.20}"
-EGO_LOSS_W="${EGO_LOSS_W:-0.1}"
+EGO_LOSS_W="${EGO_LOSS_W:-${DEFAULT_EGO_W}}"
 BG_ATTN_W="${BG_ATTN_W:-0.2}"
 TDE_ALPHA="${TDE_ALPHA:-0.1}"
 MULTI_CLIP="${MULTI_CLIP:-1}"
+HIER_HEAD="${HIER_HEAD:-1}"
 TS="$(date +%d%m%Y_%H%M)"
-EXP_NAME="${EXP_NAME:-phase3_factorized6x20_${BACKBONE}_L${DIFF_LAYERS}_64c_${TS}}"
+EXP_NAME="${EXP_NAME:-phase3_hier_fact6x20_${BACKBONE}_L${DIFF_LAYERS}_64c_${TS}}"
 RESUME_ARG=""
 if [ -n "${RESUME_PATH:-}" ]; then
   RESUME_ARG="--resume ${RESUME_PATH}"
@@ -48,8 +51,12 @@ FPN_ARG=""
 if [[ "${BACKBONE}" == x3d* ]]; then
   FPN_ARG="--use_fpn"
 fi
+HIER_ARG=""
+if [ "${HIER_HEAD}" = "1" ]; then
+  HIER_ARG="--hierarchical_head"
+fi
 
-echo "=== [Phase 3 Factorized] ${BACKBONE} + Factorized(6 Obj x 20 Act) + Causal-v3 + Masked-Slot Diffusion ==="
+echo "=== [Phase 3 Tri-Factorized] ${BACKBONE} + Factorized(6x20) + Hierarchical(32x2) + Causal-v3 + Masked-Slot Diffusion ==="
 python train_taco.py \
   --dataset taco \
   --root "${DATA_ROOT}" \
@@ -57,6 +64,7 @@ python train_taco.py \
   --backbone "${BACKBONE}" \
   ${FPN_ARG} \
   --factorized_slots \
+  ${HIER_ARG} \
   --num_slots 64 \
   --allocated_slot \
   --bg_slot \

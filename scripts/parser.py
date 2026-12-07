@@ -95,6 +95,7 @@ def get_parser():
     # Phase 4 backbone & anti-overfitting
     parser.add_argument('--use_fpn', action='store_true', help='Enable Down-FPN (Stage4 16x48 -> 8x24) on X3D')
     parser.add_argument('--factorized_slots', action='store_true', help='Enable Factorized Object(6) x Action(20) Slot Attention -> 64')
+    parser.add_argument('--hierarchical_head', action='store_true', help='Enable Hierarchical Presence(32) x Ego-Interaction(2) conditional head')
     parser.add_argument('--pair_loss_weight', type=float, default=0.0, help='Weight for PairwiseInteractionLoss separating (x, x+) pairs')
     parser.add_argument('--dino_unfreeze_blocks', type=int, default=0, help='Number of last DINOv3/v2 blocks to unfreeze (0=frozen)')
     parser.add_argument('--mixup_alpha', type=float, default=0.0, help='Video Mixup Beta(alpha, alpha) parameter (0 disables)')

@@ -282,6 +282,92 @@ class CrossModalFactorizedComposer(nn.Module):
         return base + prior
 
 
+class HierarchicalInteractionHead(nn.Module):
+    """Hierarchical Presence(32) x Conditional Ego-Interaction(2) Head -> 64 Logits.
+
+    Decomposes the 64 TACO classes into 32 mutually-exclusive (x, x+) trajectory pairs:
+      1. Presence branch (32): P(present_{o,a}) pools (s_x + s_{x+}) so rare ego-interactive
+         classes (e.g., p+: 548 samples) share visual evidence with non-interactive (p: 1,465).
+      2. Conditional Ego-Interaction branch (32): P(inter | present, ego_feat) takes
+         [s_{x+} - s_x, 0.5*(s_x + s_{x+}), ego_proj] to separate x vs x+.
+      3. Exact Bayesian composition in logit space:
+           p_{x+} = p_pres * p_inter,   p_{x} = p_pres * (1 - p_inter)
+         returned as a bounded, learnably-scaled residual to add onto the 64 main logits.
+    """
+
+    def __init__(self, dim: int = 256, ego_dim: int = 128, dropout: float = 0.1):
+        super().__init__()
+        non_idx = list(range(0, 12)) + list(range(24, 36)) + list(range(48, 56))
+        int_idx = list(range(12, 24)) + list(range(36, 48)) + list(range(56, 64))
+        self.register_buffer("non_idx", torch.tensor(non_idx, dtype=torch.long), persistent=False)
+        self.register_buffer("int_idx", torch.tensor(int_idx, dtype=torch.long), persistent=False)
+
+        ego_h = dim // 4  # 64
+        self.ego_proj = nn.Sequential(
+            nn.LayerNorm(ego_dim),
+            nn.Linear(ego_dim, ego_h),
+            nn.GELU(),
+        )
+        # Shared presence scorer across all 32 (object, trajectory) pairs + per-pair bias
+        self.pres_mlp = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, dim // 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim // 2, 1),
+        )
+        self.pres_bias = nn.Parameter(torch.zeros(1, 32))
+
+        # Conditional ego-interaction scorer: [s_{x+} - s_x, h_pres, ego_proj] -> logit(x+ | present)
+        self.inter_mlp = nn.Sequential(
+            nn.LayerNorm(dim * 2 + ego_h),
+            nn.Linear(dim * 2 + ego_h, dim // 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim // 2, 1),
+        )
+        self.inter_bias = nn.Parameter(torch.zeros(1, 32))
+
+        # Learnable residual scale (starts at 0.25 to blend smoothly with main TDE + shared head)
+        self.hier_scale = nn.Parameter(torch.tensor(0.25))
+
+    def forward(self, s_64: torch.Tensor, ego_feat: torch.Tensor | None):
+        """Returns (hier_residual_64 [B,64], pres_logits [B,32], inter_logits [B,32])."""
+        B = s_64.size(0)
+        device = s_64.device
+        non_idx = self.non_idx.to(device)
+        int_idx = self.int_idx.to(device)
+
+        s_non = s_64[:, non_idx, :]  # [B, 32, D]
+        s_int = s_64[:, int_idx, :]  # [B, 32, D]
+        h_pres = 0.5 * (s_non + s_int)
+
+        pres_logits = self.pres_mlp(h_pres).squeeze(-1) + self.pres_bias  # [B, 32]
+
+        if ego_feat is None:
+            ego_h = s_64.new_zeros((B, 32, self.ego_proj[1].out_features))
+        else:
+            ego_h = self.ego_proj(ego_feat).unsqueeze(1).expand(-1, 32, -1)
+
+        inter_in = torch.cat([s_int - s_non, h_pres, ego_h], dim=-1)
+        inter_logits = self.inter_mlp(inter_in).squeeze(-1) + self.inter_bias  # [B, 32]
+
+        # Exact conditional probabilities in FP32 -> logit space (numerically stable under BF16)
+        p_pres = torch.sigmoid(pres_logits.float())
+        p_inter = torch.sigmoid(inter_logits.float())
+        p_int_joint = (p_pres * p_inter).clamp(1e-4, 1.0 - 1e-4)
+        p_non_joint = (p_pres * (1.0 - p_inter)).clamp(1e-4, 1.0 - 1e-4)
+
+        z_int_hier = torch.logit(p_int_joint)
+        z_non_hier = torch.logit(p_non_joint)
+
+        hier_64 = s_64.new_zeros((B, 64), dtype=torch.float32)
+        hier_64[:, non_idx] = z_non_hier
+        hier_64[:, int_idx] = z_int_hier
+        hier_res = (self.hier_scale.float() * hier_64).to(dtype=s_64.dtype)
+        return hier_res, pres_logits, inter_logits
+
+
 class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
     """Phase 3 model: causal deconfounding + latent slot diffusion refiner.
 
@@ -302,6 +388,7 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         self.use_diffusion = bool(getattr(args, "use_diffusion", False))
         self.use_fpn = bool(getattr(args, "use_fpn", False))
         self.factorized_slots = bool(getattr(args, "factorized_slots", False)) and (num_actor_class == 64)
+        self.hierarchical_head = bool(getattr(args, "hierarchical_head", False)) and (num_actor_class == 64)
         self.slot_iters = int(getattr(args, "slot_iters", 1))
         self.learnable_slots = bool(getattr(args, "learnable_slots", False))
         self.diff_ensemble = int(getattr(args, "diff_ensemble", 1))
@@ -482,6 +569,16 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         else:
             self.diffuser = None
 
+        # Hierarchical Presence(32) x Conditional Ego-Interaction(2) head
+        if self.hierarchical_head:
+            self.hier_head = HierarchicalInteractionHead(
+                dim=self.slot_dim,
+                ego_dim=self.ego_c,
+                dropout=0.1,
+            )
+        else:
+            self.hier_head = None
+
         self.drop = nn.Dropout(p=0.5)
         self.pool = nn.AdaptiveAvgPool3d(output_size=1)
 
@@ -614,17 +711,25 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
                 self.last_diff_loss = slots_for_head.new_zeros(())
 
         # Classification
+        pres_logits = None
+        inter_logits = None
         if self.use_causal and self.tde_head is not None and z_ctx is not None:
             tde_out = self.tde_head(slots_for_head, z_ctx)
             actor_logits = tde_out["tde"]
             if self.factorized_slots and self.factor_composer is not None and obj_logits is not None:
                 shared_res = self.factor_composer.shared_logits(slots_for_head, obj_logits, act_logits)
                 actor_logits = actor_logits + shared_res
+            if self.hierarchical_head and self.hier_head is not None:
+                hier_res, pres_logits, inter_logits = self.hier_head(slots_for_head, ego_feat)
+                actor_logits = actor_logits + hier_res
             direct_tde = None
             if self.training and self.use_diffusion and self.diffuser is not None:
                 direct_tde = self.tde_head(slots_pre_diff, z_ctx)["tde"]
                 if self.factorized_slots and self.factor_composer is not None and obj_logits is not None:
                     direct_tde = direct_tde + self.factor_composer.shared_logits(slots_pre_diff, obj_logits, act_logits)
+                if self.hierarchical_head and self.hier_head is not None:
+                    hier_pre, _, _ = self.hier_head(slots_pre_diff, ego_feat)
+                    direct_tde = direct_tde + hier_pre
             if self.training:
                 if self.factorized_slots and s_obj_raw is not None and s_act20_raw is not None:
                     # Apply orthogonality ONLY within the 6 Object slots & within the 20 Action slots
@@ -641,6 +746,8 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
                 "direct_tde": direct_tde,
                 "obj_logits": obj_logits,
                 "act_logits": act_logits,
+                "pres_logits": pres_logits,
+                "inter_logits": inter_logits,
                 "attn_obj": attn_obj_raw if self.training else None,
                 "attn_act": attn_act_raw if self.training else None,
                 "ortho_loss": ortho_val,

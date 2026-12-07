@@ -376,6 +376,21 @@ class Engine(object):
                             fac_attn_loss = fac_attn_loss + F.binary_cross_entropy(aa, torch.zeros_like(aa))
                         loss = loss + 0.5 * fac_attn_loss
                         self.action_attn_loss_epoch += float((0.5 * fac_attn_loss).detach().item())
+                pres_logits = aux.get('pres_logits', None)
+                inter_logits = aux.get('inter_logits', None)
+                if pres_logits is not None and inter_logits is not None and batch['actor'].size(-1) == 64:
+                    y64_h = batch['actor']
+                    y_non = torch.cat([y64_h[:, 0:12], y64_h[:, 24:36], y64_h[:, 48:56]], dim=-1)
+                    y_int = torch.cat([y64_h[:, 12:24], y64_h[:, 36:48], y64_h[:, 56:64]], dim=-1)
+                    y_pres = torch.maximum(y_non, y_int)
+                    loss = loss + 0.30 * self._compute_actor_loss(pres_logits, y_pres, is_train=True)
+                    y_inter = (y_int / (y_non + y_int + 1e-6)).clamp(0.0, 1.0)
+                    pres_mask = (y_pres > 0.1).float()
+                    inter_bce = F.binary_cross_entropy_with_logits(
+                        inter_logits.float(), y_inter.float(), reduction='none'
+                    )
+                    inter_loss = (inter_bce * pres_mask).sum() / pres_mask.sum().clamp(min=1.0)
+                    loss = loss + 0.35 * inter_loss
                 if ortho_loss is not None:
                     # Inter-agent slot disentanglement (keeps c/b/p slots orthogonal)
                     ortho_w = self.causal_inv_weight * ortho_loss.float()
