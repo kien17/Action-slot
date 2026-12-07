@@ -360,6 +360,22 @@ class Engine(object):
                     y_act = torch.cat([y_veh, y_ped], dim=-1)
                     loss = loss + 0.35 * self._compute_actor_loss(obj_logits, y_obj, is_train=True)
                     loss = loss + 0.35 * self._compute_actor_loss(act_logits, y_act, is_train=True)
+                    # Factorized negative-slot attention supervision (FP32, outside autocast):
+                    # suppresses ONLY truly absent objects (y_obj==0) & absent trajectories (y_act==0).
+                    attn_obj = aux.get('attn_obj', None)
+                    attn_act = aux.get('attn_act', None)
+                    if attn_obj is not None and attn_act is not None:
+                        neg_obj = (y_obj == 0.0)
+                        neg_act = (y_act == 0.0)
+                        fac_attn_loss = torch.zeros((), device=self.device, dtype=torch.float32)
+                        if neg_obj.any():
+                            ao = attn_obj.float().clamp(1e-6, 1.0 - 1e-6)[neg_obj]
+                            fac_attn_loss = fac_attn_loss + F.binary_cross_entropy(ao, torch.zeros_like(ao))
+                        if neg_act.any():
+                            aa = attn_act.float().clamp(1e-6, 1.0 - 1e-6)[neg_act]
+                            fac_attn_loss = fac_attn_loss + F.binary_cross_entropy(aa, torch.zeros_like(aa))
+                        loss = loss + 0.5 * fac_attn_loss
+                        self.action_attn_loss_epoch += float((0.5 * fac_attn_loss).detach().item())
                 if ortho_loss is not None:
                     # Inter-agent slot disentanglement (keeps c/b/p slots orthogonal)
                     ortho_w = self.causal_inv_weight * ortho_loss.float()

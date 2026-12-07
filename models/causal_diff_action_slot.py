@@ -564,9 +564,13 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
         act_logits = None
         s_obj_raw = None
         s_act20_raw = None
+        attn_obj_raw = None
+        attn_act_raw = None
         if self.factorized_slots and self.factor_composer is not None:
             s_obj_raw, bg_obj, attn_obj = self.obj_slot_attention(x_flat)   # [B,6,D], [B,1,D], [B,7,L]
             s_act20_raw, bg_act, attn_act = self.act_slot_attention(x_flat) # [B,20,D], [B,1,D], [B,21,L]
+            attn_obj_raw = attn_obj[:, :6, :]
+            attn_act_raw = attn_act[:, :20, :]
             slots_act, obj_logits, act_logits = self.factor_composer(s_obj_raw, s_act20_raw)
             bg_slot = 0.5 * (bg_obj + bg_act)
             attn = self.factor_composer.compose_attn(attn_obj, attn_act)  # [B, 65, L]
@@ -637,6 +641,8 @@ class CAUSAL_DIFF_ACTION_SLOT(nn.Module):
                 "direct_tde": direct_tde,
                 "obj_logits": obj_logits,
                 "act_logits": act_logits,
+                "attn_obj": attn_obj_raw if self.training else None,
+                "attn_act": attn_act_raw if self.training else None,
                 "ortho_loss": ortho_val,
                 "z_ctx": z_ctx,
                 "s_causal": slots_for_head,
